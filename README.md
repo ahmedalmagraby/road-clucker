@@ -2,6 +2,8 @@
 
 A modern, hyper-animated, 60FPS Three.js endless road-crossing arcade game built with **TypeScript + Vite + Three.js**, engineered for both **mobile touchscreens** and **PC**.
 
+**Play Live:** [https://ahmedalmagraby.github.io/road-clucker/](https://ahmedalmagraby.github.io/road-clucker/)
+
 ## Features
 
 - **Modern Stylized Toy-Diorama 3D World**: Smooth beveled procedural models, dynamic directional shadows, and zero external asset latency.
