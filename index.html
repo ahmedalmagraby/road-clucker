@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#ff7a29" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta
+      name="description"
+      content="Road Clucker — dodge busy urban traffic, express light-rail trams, and swooping hawks in this modern 60FPS 3D Three.js road-crossing game for mobile and PC."
+    />
+    <title>Road Clucker — 3D Endless Traffic Crossing</title>
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fredoka:wght@600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <main id="app" class="app-shell">
+      <div id="canvas-mount" class="canvas-mount" aria-label="Road Clucker 3D Game Canvas"></div>
+
+      <!-- Subtle vignette feedback overlays (Time-Slow & Danger) -->
+      <div id="slowmo-vignette" class="fx-vignette fx-vignette--slowmo" aria-hidden="true"></div>
+      <div id="danger-vignette" class="fx-vignette fx-vignette--danger" aria-hidden="true"></div>
+
+      <!-- World-projected floating callouts -->
+      <div id="floating-layer" class="floating-layer" aria-hidden="true"></div>
+
+      <!-- Zone transition banner -->
+      <div id="zone-banner" class="zone-banner" role="status" aria-live="polite">
+        <span id="zone-banner-kicker" class="zone-banner__kicker">ENTERING ZONE</span>
+        <span id="zone-banner-name" class="zone-banner__name">MORNING SUBURBS</span>
+      </div>
+
+      <!-- Active Gameplay HUD -->
+      <header id="gameplay-hud" class="hud hidden" aria-label="Game HUD">
+        <div class="hud__left">
+          <div class="score-block">
+            <span id="hud-score" class="score-block__value">0</span>
+            <div class="score-block__meta">
+              <span class="score-block__best">BEST <strong id="hud-best">0</strong></span>
+              <span id="hud-zone-tag" class="zone-chip">Suburbs</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hud__center">
+          <div id="combo-pill" class="combo-pill hidden" aria-live="polite">
+            <div class="combo-pill__top">
+              <span class="combo-pill__label">CLOSE CALL</span>
+              <span id="combo-multiplier" class="combo-pill__mult">x2</span>
+            </div>
+            <div class="combo-pill__track">
+              <div id="combo-bar" class="combo-pill__fill"></div>
+            </div>
+          </div>
+
+          <div id="powerup-stack" class="powerup-stack" aria-live="polite"></div>
+        </div>
+
+        <div class="hud__right">
+          <div class="corn-counter" title="Golden Corn">
+            <span class="corn-counter__icon" aria-hidden="true">🌽</span>
+            <span id="hud-corn" class="corn-counter__value">0</span>
+          </div>
+          <button
+            id="btn-mute-quick"
+            class="icon-btn"
+            type="button"
+            aria-label="Toggle Sound"
+            title="Toggle Sound"
+          >
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M11 5L6 9H2v6h4l5 4V5z"></path>
+              <path class="sound-waves" d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+              <path class="sound-muted hidden" d="M23 9l-6 6M17 9l6 6"></path>
+            </svg>
+          </button>
+          <button
+            id="btn-pause"
+            class="icon-btn"
+            type="button"
+            aria-label="Pause Game"
+            title="Pause (P)"
+          >
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="currentColor">
+              <rect x="6" y="4" width="4.5" height="16" rx="1.8"></rect>
+              <rect x="13.5" y="4" width="4.5" height="16" rx="1.8"></rect>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- FPS Pill (Optional in Settings) -->
+      <div id="fps-badge" class="fps-badge hidden" aria-hidden="true">60 FPS · AUTO</div>
+
+      <!-- Optional On-Screen Mobile D-Pad -->
+      <div id="dpad-overlay" class="dpad hidden" aria-label="Directional Controls">
+        <button id="dpad-up" class="dpad__btn dpad__btn--up" type="button" aria-label="Hop Forward">▲</button>
+        <button id="dpad-left" class="dpad__btn dpad__btn--left" type="button" aria-label="Hop Left">◀</button>
+        <button id="dpad-right" class="dpad__btn dpad__btn--right" type="button" aria-label="Hop Right">▶</button>
+        <button id="dpad-down" class="dpad__btn dpad__btn--down" type="button" aria-label="Hop Backward">▼</button>
+      </div>
+
+      <!-- Title Overlay (Floats cleanly over live animated 3D world) -->
+      <section id="title-overlay" class="overlay overlay--title" aria-label="Title Screen">
+        <div class="title-top-bar">
+          <div class="corn-counter corn-counter--lg">
+            <span class="corn-counter__icon" aria-hidden="true">🌽</span>
+            <span id="title-corn" class="corn-counter__value">0</span>
+          </div>
+          <div class="title-top-actions">
+            <button id="btn-title-settings" class="icon-btn icon-btn--light" type="button" aria-label="Settings" title="Settings">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="title-hero">
+          <h1 class="game-logo">
+            <span class="game-logo__top">ROAD</span>
+            <span class="game-logo__bottom">CLUCKER</span>
+          </h1>
+          <p id="title-best-line" class="title-best">BEST RUN: <strong id="title-best">0</strong></p>
+        </div>
+
+        <div class="title-bottom">
+          <button id="btn-play" class="cta-btn cta-btn--primary" type="button">
+            TAP OR PRESS SPACE TO PLAY
+          </button>
+          <div class="title-secondary-row">
+            <button id="btn-open-roster" class="cta-btn cta-btn--secondary" type="button">
+              <span aria-hidden="true">🐔</span> CHARACTERS
+              <span id="roster-count-badge" class="pill-count">1/7</span>
+            </button>
+          </div>
+          <p class="controls-hint">
+            <span class="controls-hint__pc">WASD / Arrows / Space to hop · Hold to crouch</span>
+            <span class="controls-hint__mobile">Tap to hop forward · Swipe to steer · Hold to crouch</span>
+          </p>
+        </div>
+      </section>
+
+      <!-- Pause Overlay -->
+      <section id="pause-overlay" class="overlay overlay--modal hidden" aria-label="Paused" role="dialog" aria-modal="true">
+        <div class="panel panel--compact">
+          <h2 class="panel__title">Paused</h2>
+          <p class="panel__subtitle">Catch your breath before the next lane.</p>
+          <div class="panel__actions-col">
+            <button id="btn-resume" class="cta-btn cta-btn--primary" type="button">RESUME</button>
+            <button id="btn-pause-settings" class="cta-btn cta-btn--secondary" type="button">SETTINGS</button>
+            <button id="btn-quit-title" class="cta-btn cta-btn--ghost" type="button">BACK TO TITLE</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Game Over Overlay -->
+      <section id="gameover-overlay" class="overlay overlay--modal hidden" aria-label="Game Over" role="dialog" aria-modal="true">
+        <div class="panel panel--gameover">
+          <div id="gameover-badge" class="new-best-ribbon hidden">NEW BEST!</div>
+          <p id="gameover-cause" class="gameover-cause">FLATTENED BY TRAFFIC</p>
+          <div class="gameover-score">
+            <span id="gameover-score-val" class="gameover-score__num">0</span>
+            <span class="gameover-score__label">SCORE</span>
+          </div>
+
+          <div class="stats-grid">
+            <div class="stat-cell">
+              <span class="stat-cell__label">BEST</span>
+              <strong id="gameover-best-val" class="stat-cell__val">0</strong>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-cell__label">CORN</span>
+              <strong id="gameover-corn-val" class="stat-cell__val">+0</strong>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-cell__label">CLOSE CALLS</span>
+              <strong id="gameover-nearmiss-val" class="stat-cell__val">0</strong>
+            </div>
+          </div>
+
+          <div class="panel__actions-col">
+            <button id="btn-restart" class="cta-btn cta-btn--primary" type="button">PLAY AGAIN</button>
+            <div class="panel__actions-row">
+              <button id="btn-gameover-roster" class="cta-btn cta-btn--secondary" type="button">
+                🐔 CHARACTERS
+              </button>
+              <button id="btn-gameover-home" class="cta-btn cta-btn--ghost" type="button">
+                TITLE
+              </button>
+            </div>
+          </div>
+          <p class="gameover-tip">Press <strong>Space</strong> or <strong>R</strong> for instant retry</p>
+        </div>
+      </section>
+
+      <!-- Character Roster Modal -->
+      <section id="roster-overlay" class="overlay overlay--sheet hidden" aria-label="Character Roster" role="dialog" aria-modal="true">
+        <div class="panel panel--roster">
+          <div class="panel__header">
+            <div>
+              <h2 class="panel__title">Coop Roster</h2>
+              <p class="panel__subtitle">Unlock expressive 3D skins with Golden Corn</p>
+            </div>
+            <div class="panel__header-right">
+              <div class="corn-counter">
+                <span class="corn-counter__icon" aria-hidden="true">🌽</span>
+                <span id="roster-corn" class="corn-counter__value">0</span>
+              </div>
+              <button id="btn-close-roster" class="icon-btn" type="button" aria-label="Close Roster">✕</button>
+            </div>
+          </div>
+          <div id="roster-grid" class="roster-grid"></div>
+        </div>
+      </section>
+
+      <!-- Settings Modal -->
+      <section id="settings-overlay" class="overlay overlay--modal hidden" aria-label="Settings" role="dialog" aria-modal="true">
+        <div class="panel panel--settings">
+          <div class="panel__header">
+            <h2 class="panel__title">Settings</h2>
+            <button id="btn-close-settings" class="icon-btn" type="button" aria-label="Close Settings">✕</button>
+          </div>
+
+          <div class="settings-list">
+            <label class="setting-row" for="toggle-sfx">
+              <span class="setting-row__info">
+                <strong>Sound Effects</strong>
+                <small>Clucks, hops, horns &amp; crossing bells</small>
+              </span>
+              <input id="toggle-sfx" class="switch" type="checkbox" checked />
+            </label>
+
+            <label class="setting-row" for="toggle-music">
+              <span class="setting-row__info">
+                <strong>Procedural Groove</strong>
+                <small>Light rhythmic city percussion bed</small>
+              </span>
+              <input id="toggle-music" class="switch" type="checkbox" checked />
+            </label>
+
+            <label class="setting-row" for="toggle-haptics">
+              <span class="setting-row__info">
+                <strong>Mobile Haptics</strong>
+                <small>Vibration feedback on hops &amp; near misses</small>
+              </span>
+              <input id="toggle-haptics" class="switch" type="checkbox" checked />
+            </label>
+
+            <label class="setting-row" for="toggle-dpad">
+              <span class="setting-row__info">
+                <strong>On-Screen D-Pad</strong>
+                <small>Directional thumb buttons instead of swipe</small>
+              </span>
+              <input id="toggle-dpad" class="switch" type="checkbox" />
+            </label>
+
+            <label class="setting-row" for="toggle-fps">
+              <span class="setting-row__info">
+                <strong>Performance Counter</strong>
+                <small>Show live FPS &amp; active quality tier</small>
+              </span>
+              <input id="toggle-fps" class="switch" type="checkbox" />
+            </label>
+
+            <div class="setting-row setting-row--stack">
+              <span class="setting-row__info">
+                <strong>Graphics Quality</strong>
+                <small>Auto adapts to sustain smooth 60 FPS</small>
+              </span>
+              <div class="segmented" role="radiogroup" aria-label="Graphics Quality">
+                <button id="quality-auto" class="segmented__btn" data-quality="auto" type="button">Auto</button>
+                <button id="quality-high" class="segmented__btn" data-quality="high" type="button">High</button>
+                <button id="quality-performance" class="segmented__btn" data-quality="performance" type="button">Saver</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

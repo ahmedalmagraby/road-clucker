@@ -1,0 +1,18 @@
+{
+  "name": "Road Clucker",
+  "short_name": "Road Clucker",
+  "description": "Dodge bustling city traffic, express light-rail trams, and swooping hawks in this modern 60FPS 3D road-crossing arcade game.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#dff3ff",
+  "theme_color": "#ff7a29",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
