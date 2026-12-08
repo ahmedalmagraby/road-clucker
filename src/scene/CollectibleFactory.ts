@@ -4,12 +4,18 @@ import { MaterialLibrary } from './MaterialLibrary';
 
 /**
  * Builds stylized rotating Golden Corn and glowing Power-Up tokens.
+ * All geometries are shared once on construction — zero GPU leaks on lane recycle.
  */
 export class CollectibleFactory {
   private readonly mats: MaterialLibrary;
+
   private readonly cobGeo = new THREE.CapsuleGeometry(0.17, 0.36, 6, 10);
   private readonly huskGeo = new THREE.ConeGeometry(0.18, 0.42, 6);
   private readonly haloGeo = new THREE.TorusGeometry(0.45, 0.045, 6, 18);
+  private readonly shieldGeo = new THREE.OctahedronGeometry(0.32, 1);
+  private readonly magnetArcGeo = new THREE.TorusGeometry(0.24, 0.09, 8, 16, Math.PI);
+  private readonly magnetTipGeo = new THREE.BoxGeometry(0.16, 0.22, 0.16);
+  private readonly hourglassConeGeo = new THREE.ConeGeometry(0.24, 0.34, 6);
 
   constructor(mats: MaterialLibrary) {
     this.mats = mats;
@@ -50,29 +56,27 @@ export class CollectibleFactory {
     const ringMat = this.mats.basic(color, 0.85);
 
     if (type === 'shield') {
-      const emblem = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 1), coreMat);
+      const emblem = new THREE.Mesh(this.shieldGeo, coreMat);
       emblem.scale.set(1.0, 1.18, 0.52);
       emblem.castShadow = true;
       g.add(emblem);
     } else if (type === 'magnet') {
       const arc = new THREE.Mesh(
-        new THREE.TorusGeometry(0.24, 0.09, 8, 16, Math.PI),
+        this.magnetArcGeo,
         this.mats.standard(0xe63946, 0.28, 0.25, 0xe63946, 0.4),
       );
       arc.position.y = 0.06;
-      const tipMat = this.mats.chromeMat;
       for (const sx of [-0.24, 0.24]) {
-        const tip = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.22, 0.16), tipMat);
+        const tip = new THREE.Mesh(this.magnetTipGeo, this.mats.chromeMat);
         tip.position.set(sx, -0.06, 0);
         g.add(tip);
       }
       g.add(arc);
     } else {
-      // Time-Slow double hourglass crystal
-      const top = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.34, 6), coreMat);
+      const top = new THREE.Mesh(this.hourglassConeGeo, coreMat);
       top.rotation.x = Math.PI;
       top.position.y = 0.16;
-      const bot = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.34, 6), coreMat);
+      const bot = new THREE.Mesh(this.hourglassConeGeo, coreMat);
       bot.position.y = -0.16;
       g.add(top, bot);
     }
@@ -82,5 +86,15 @@ export class CollectibleFactory {
     g.add(halo);
 
     return g;
+  }
+
+  public dispose(): void {
+    this.cobGeo.dispose();
+    this.huskGeo.dispose();
+    this.haloGeo.dispose();
+    this.shieldGeo.dispose();
+    this.magnetArcGeo.dispose();
+    this.magnetTipGeo.dispose();
+    this.hourglassConeGeo.dispose();
   }
 }

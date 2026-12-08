@@ -27,6 +27,7 @@ import { ScoreSystem } from '../game/ScoreSystem';
 import { getSkinById, SKINS } from '../game/skins';
 import type {
   ActivePowerUps,
+  CrashKind,
   Direction,
   GameState,
   LaneData,
@@ -44,7 +45,7 @@ import { type ActiveLaneVisual, LaneViewBuilder } from '../scene/LaneView';
 import { MaterialLibrary } from '../scene/MaterialLibrary';
 import { ParticleSystem } from '../scene/ParticleSystem';
 import { SceneManager } from '../scene/SceneManager';
-import { VehicleFactory } from '../scene/VehicleFactory';
+import { ROAD_TOP_Y, VehicleFactory } from '../scene/VehicleFactory';
 import { CameraRig } from './CameraRig';
 import { InputManager } from './InputManager';
 import { QualityController } from './QualityController';
@@ -52,6 +53,7 @@ import { loadSave, persistSave } from './Storage';
 
 export interface HudSnapshot {
   state: GameState;
+  settingsOpen: boolean;
   score: number;
   highScore: number;
   totalCorn: number;
@@ -84,6 +86,7 @@ export interface EngineListeners {
 export class GameEngine {
   public save: SaveData;
   public state: GameState = 'TITLE';
+  public settingsOpen = false;
 
   private readonly mountEl: HTMLElement;
   private readonly listeners: EngineListeners;
@@ -106,17 +109,22 @@ export class GameEngine {
   private readonly lanes = new Map<number, LaneData>();
   private readonly laneVisuals = new Map<number, ActiveLaneVisual>();
 
-  // Player kinematic & hop state
+  // Player kinematic, interpolation & hop state
   private currentRow = 0;
   private currentCol = 0;
   private playerX = 0;
   private playerY = 0;
   private playerZ = 0;
+  private prevPlayerX = 0;
+  private prevPlayerY = 0;
+  private prevPlayerZ = 0;
 
   private isHopping = false;
   private hopElapsed = 0;
   private hopStartX = 0;
   private hopStartZ = 0;
+  private hopStartRow = 0;
+  private hopStartCol = 0;
   private hopEndX = 0;
   private hopEndZ = 0;
   private hopTargetRow = 0;
@@ -135,6 +143,7 @@ export class GameEngine {
   private idleTimer = 0;
   private stateBeforeModal: GameState = 'TITLE';
   private crashTimer = 0;
+  private activeCrashKind: CrashKind | null = null;
   private gameOverElapsed = 0;
   private crashHeadline = 'FLATTENED BY TRAFFIC';
   private hitstopTimer = 0;
@@ -148,6 +157,27 @@ export class GameEngine {
   private accumulator = 0;
   private elapsedTime = 0;
   private readonly projVec = new THREE.Vector3();
+
+  // Reusable zero-allocation HUD snapshot
+  private readonly hudSnapshot: HudSnapshot = {
+    state: 'TITLE',
+    settingsOpen: false,
+    score: 0,
+    highScore: 0,
+    totalCorn: 0,
+    runCorn: 0,
+    runNearMisses: 0,
+    isNewBest: false,
+    zoneShortLabel: 'Suburbs',
+    comboMultiplier: 1,
+    comboNormalized: 0,
+    powerUps: { shield: false, magnetTimer: 0, slowmoTimer: 0, invulnTimer: 0 },
+    dangerIntensity: 0,
+    slowMoActive: false,
+    crashHeadline: 'FLATTENED BY TRAFFIC',
+    fps: 60,
+    qualityTier: 'HIGH',
+  };
 
   constructor(mountEl: HTMLElement, listeners: EngineListeners) {
     this.mountEl = mountEl;
@@ -174,6 +204,7 @@ export class GameEngine {
       getSkinById(this.save.equippedSkin),
     );
     this.sceneManager.scene.add(this.chicken.root);
+    this.sceneManager.scene.add(this.chicken.groundShadow);
 
     this.hawk = new HawkModel(this.materials);
     this.sceneManager.scene.add(this.hawk.root);
@@ -195,14 +226,15 @@ export class GameEngine {
     this.input = new InputManager(mountEl, {
       onMove: (dir) => this.handleMoveInput(dir),
       onCrouchChange: (crouching) => this.handleCrouchChange(crouching),
+      onEscape: () => this.handleEscape(),
       onPauseToggle: () => this.togglePause(),
-      onQuickRestart: () => {
-        if (this.state === 'GAME_OVER') this.startNewRun(false);
-      },
+      onQuickRestart: () => this.tryQuickRestart(),
       onAnyUserGesture: () => this.audio.unlock(),
     });
 
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('blur', this.handleWindowBlur);
+    window.addEventListener('pagehide', this.handlePageHide);
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
 
     this.resetWorldToTitle();
@@ -219,6 +251,7 @@ export class GameEngine {
 
   public startNewRun(triggerInitialHop = true): void {
     this.audio.unlock();
+    this.settingsOpen = false;
     this.clearWorld();
     this.worldGen.reset();
     this.scoreSystem.reset(this.save.highScore);
@@ -230,6 +263,9 @@ export class GameEngine {
     this.playerX = 0;
     this.playerY = 0;
     this.playerZ = 0;
+    this.prevPlayerX = 0;
+    this.prevPlayerY = 0;
+    this.prevPlayerZ = 0;
     this.isHopping = false;
     this.hopElapsed = 0;
     this.bufferedDir = null;
@@ -238,6 +274,7 @@ export class GameEngine {
     this.idleTimer = 0;
     this.dangerIntensity = 0;
     this.hitstopTimer = 0;
+    this.activeCrashKind = null;
     this.lastZoneIndex = 0;
     this.powerUps = {
       shield: false,
@@ -248,14 +285,17 @@ export class GameEngine {
 
     this.chicken.resetPose();
     this.chicken.root.position.set(0, 0, 0);
+    this.chicken.syncGroundShadow(0, 0, 0, 0.03);
 
     this.ensureRowsAround(0);
+    this.createOpeningTrafficCalm();
     this.cameraRig.snapTo(0, 0);
     this.sceneManager.updateAtmosphere(0, 0, 0, 1, true);
 
     this.state = 'PLAYING';
     this.audio.setGroovePlaying(true);
     this.audio.setSlowMo(false);
+    this.input.clearAllState();
     this.input.setEnabled(true);
 
     if (triggerInitialHop) {
@@ -265,6 +305,8 @@ export class GameEngine {
   }
 
   public resetWorldToTitle(): void {
+    this.flushProgressToSave();
+    this.settingsOpen = false;
     this.clearWorld();
     this.worldGen.reset();
     this.scoreSystem.reset(this.save.highScore);
@@ -276,12 +318,16 @@ export class GameEngine {
     this.playerX = 0;
     this.playerY = 0;
     this.playerZ = 0;
+    this.prevPlayerX = 0;
+    this.prevPlayerY = 0;
+    this.prevPlayerZ = 0;
     this.isHopping = false;
     this.bufferedDir = null;
     this.isCrouching = false;
     this.crouchCharge = 0;
     this.idleTimer = 0;
     this.dangerIntensity = 0;
+    this.activeCrashKind = null;
     this.lastZoneIndex = 0;
     this.powerUps = {
       shield: false,
@@ -292,6 +338,7 @@ export class GameEngine {
 
     this.chicken.resetPose();
     this.chicken.root.position.set(0, 0, 0);
+    this.chicken.syncGroundShadow(0, 0, 0, 0.03);
 
     this.ensureRowsAround(0);
     this.cameraRig.snapTo(0, 0);
@@ -304,23 +351,40 @@ export class GameEngine {
     this.emitHud();
   }
 
+  public openSettings(): void {
+    this.settingsOpen = true;
+    this.input.setEnabled(false);
+    this.emitHud();
+  }
+
+  public closeSettings(): void {
+    if (!this.settingsOpen) return;
+    this.settingsOpen = false;
+    this.input.setEnabled(this.state === 'TITLE' || this.state === 'PLAYING');
+    this.emitHud();
+  }
+
   public togglePause(): void {
+    if (this.settingsOpen || this.state === 'ROSTER') return;
     if (this.state === 'PLAYING') {
       this.state = 'PAUSED';
       this.audio.setGroovePlaying(false);
       this.isCrouching = false;
       this.crouchCharge = 0;
+      this.input.setEnabled(false);
       this.emitHud();
     } else if (this.state === 'PAUSED') {
       this.state = 'PLAYING';
       this.audio.setGroovePlaying(true);
       this.lastTimestamp = performance.now();
+      this.input.setEnabled(true);
       this.emitHud();
     }
   }
 
   public openRoster(): void {
     if (this.state === 'ROSTER') return;
+    this.settingsOpen = false;
     this.stateBeforeModal = this.state === 'GAME_OVER' ? 'GAME_OVER' : 'TITLE';
     this.state = 'ROSTER';
     this.input.setEnabled(false);
@@ -393,30 +457,61 @@ export class GameEngine {
 
   public destroy(): void {
     cancelAnimationFrame(this.rafId);
+    this.flushProgressToSave();
+    this.clearWorld();
     this.input.destroy();
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('blur', this.handleWindowBlur);
+    window.removeEventListener('pagehide', this.handlePageHide);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
-    this.sceneManager.renderer.dispose();
+    this.laneViewBuilder.dispose();
+    this.vehicleFactory.dispose();
+    this.collectibleFactory.dispose();
+    this.chicken.dispose();
+    this.hawk.dispose();
+    this.particles.dispose();
+    this.materials.dispose();
+    this.sceneManager.dispose();
+  }
+
+  private handleEscape(): void {
+    if (this.settingsOpen) {
+      this.closeSettings();
+      return;
+    }
+    if (this.state === 'ROSTER') {
+      this.closeRoster();
+      return;
+    }
+    this.togglePause();
+  }
+
+  private tryQuickRestart(): void {
+    if (this.settingsOpen) return;
+    if (this.state === 'GAME_OVER' && this.gameOverElapsed >= 0.35) {
+      this.startNewRun(false);
+    }
   }
 
   private handleMoveInput(dir: Direction): void {
+    if (this.settingsOpen) return;
+
     if (this.state === 'TITLE') {
       this.startNewRun(false);
       this.tryStartHop(dir);
       return;
     }
 
-    if (this.state === 'GAME_OVER' && dir === 'up') {
-      if (this.gameOverElapsed >= 0.35) {
-        this.startNewRun(false);
-      }
+    if (this.state === 'GAME_OVER') {
+      if (dir === 'up') this.tryQuickRestart();
       return;
     }
 
     if (this.state !== 'PLAYING') return;
 
     if (this.isHopping) {
-      if (this.hopElapsed / HOP_DURATION >= 0.28) {
+      // Generous 1-step input buffer during hops so rapid tapping never drops a beat!
+      if (this.hopElapsed / HOP_DURATION >= 0.12) {
         this.bufferedDir = dir;
       }
       return;
@@ -426,7 +521,7 @@ export class GameEngine {
   }
 
   private handleCrouchChange(crouching: boolean): void {
-    if (this.state !== 'PLAYING' && this.state !== 'TITLE') {
+    if (this.settingsOpen || (this.state !== 'PLAYING' && this.state !== 'TITLE')) {
       this.isCrouching = false;
       return;
     }
@@ -459,29 +554,27 @@ export class GameEngine {
 
     this.chicken.setTargetYaw(yaw);
 
-    // Enforce playable lateral bounds & safe rear boundary
-    if (nextCol < PLAYABLE_MIN_COL || nextCol > PLAYABLE_MAX_COL) {
-      this.chicken.triggerCluck();
-      return;
-    }
-    if (nextRow < -2) {
-      this.chicken.triggerCluck();
+    if (nextCol < PLAYABLE_MIN_COL || nextCol > PLAYABLE_MAX_COL || nextRow < -2) {
+      this.triggerObstacleBump(nextCol * TILE_SIZE, -nextRow * TILE_SIZE);
       return;
     }
 
     const targetLane = this.lanes.get(nextRow);
     if (targetLane && targetLane.blockedCols.has(nextCol)) {
-      // Comic obstacle bump cluck
-      this.chicken.triggerCluck();
-      this.audio.playCluck(this.activeSkin, 0.14);
-      this.cameraRig.addShake(0.14);
+      this.triggerObstacleBump(nextCol * TILE_SIZE, -nextRow * TILE_SIZE);
       return;
     }
 
+    this.launchHop(nextRow, nextCol);
+  }
+
+  private launchHop(nextRow: number, nextCol: number, playAudio = true): void {
     this.isHopping = true;
     this.hopElapsed = 0;
     this.hopStartX = this.playerX;
     this.hopStartZ = this.playerZ;
+    this.hopStartRow = this.currentRow;
+    this.hopStartCol = this.currentCol;
     this.hopTargetRow = nextRow;
     this.hopTargetCol = nextCol;
     this.hopEndX = nextCol * TILE_SIZE;
@@ -491,25 +584,75 @@ export class GameEngine {
 
     const skin = this.activeSkin;
     this.chicken.triggerCluck();
-    this.audio.playHop(skin);
-    this.haptics.hop();
+    if (playAudio) {
+      this.audio.playHop(skin);
+      this.haptics.hop();
+    }
 
-    // Signature skin hop trails
     if (skin.accessory === 'astro') {
-      this.particles.burstDust(this.playerX, 0.35, this.playerZ, 5, 0xbae6fd);
+      this.particles.burstDust(this.playerX, 0.32, this.playerZ, 8, 0xbae6fd);
     } else if (skin.accessory === 'royal') {
-      this.particles.burstSparkles(this.playerX, 0.5, this.playerZ, 5, 0xffd166);
+      this.particles.burstSparkles(this.playerX, 0.5, this.playerZ, 6, 0xffd166);
+    }
+  }
+
+  private triggerObstacleBump(propX: number, propZ: number): void {
+    this.chicken.triggerBump();
+    this.audio.playBump();
+    this.audio.playCluck(this.activeSkin, 0.14);
+    this.cameraRig.addShake(0.16);
+    this.particles.burstDust(
+      (this.playerX + propX) * 0.5,
+      0.45,
+      (this.playerZ + propZ) * 0.5,
+      5,
+      0xd9f99d,
+    );
+  }
+
+  /**
+   * Ensures rows 2 & 3 open with a clean readable gap near col 0 so players
+   * are never immediately blindsided on their very first hop.
+   */
+  private createOpeningTrafficCalm(): void {
+    const span = VEHICLE_WRAP_X * 2;
+    for (const row of [2, 3]) {
+      const lane = this.lanes.get(row);
+      if (!lane || lane.type !== 'road' || lane.vehicles.length === 0) continue;
+
+      let blockingCenter = lane.vehicles.find(
+        (v) => Math.abs(v.x) < v.length * 0.5 + 4.4,
+      );
+      let tries = 0;
+      while (blockingCenter && tries < 6) {
+        for (const v of lane.vehicles) {
+          v.x += 5.5;
+          if (v.x > VEHICLE_WRAP_X) v.x -= span;
+          v.prevX = v.x;
+        }
+        blockingCenter = lane.vehicles.find(
+          (v) => Math.abs(v.x) < v.length * 0.5 + 4.4,
+        );
+        tries++;
+      }
     }
   }
 
   private frame = (timestamp: number): void => {
     this.rafId = requestAnimationFrame(this.frame);
 
-    const rawDt = Math.min(MAX_FRAME_DT, Math.max(0.001, (timestamp - this.lastTimestamp) / 1000));
+    const rawDt = Math.min(
+      MAX_FRAME_DT,
+      Math.max(0.001, (timestamp - this.lastTimestamp) / 1000),
+    );
     this.lastTimestamp = timestamp;
 
-    // Adaptive 60FPS Quality Governor
-    if (this.quality.recordFrame(rawDt)) {
+    // Sample FPS only during active rendering (not while paused or in menus)
+    if (
+      !this.settingsOpen &&
+      (this.state === 'TITLE' || this.state === 'PLAYING') &&
+      this.quality.recordFrame(rawDt)
+    ) {
       this.applyQualityProfile();
     }
 
@@ -518,7 +661,6 @@ export class GameEngine {
       return;
     }
 
-    // Brief tactile hitstop on near-miss or shield save
     if (this.hitstopTimer > 0) {
       this.hitstopTimer -= rawDt;
       this.cameraRig.update(
@@ -541,7 +683,8 @@ export class GameEngine {
       steps++;
     }
 
-    this.updateVisuals(rawDt);
+    const interpAlpha = Math.max(0, Math.min(1, this.accumulator / FIXED_DT));
+    this.updateVisuals(rawDt, interpAlpha);
     this.sceneManager.render(this.cameraRig.camera);
     this.emitHud();
   };
@@ -549,7 +692,10 @@ export class GameEngine {
   private fixedUpdate(dt: number): void {
     this.elapsedTime += dt;
 
-    // Power-up timer decay
+    this.prevPlayerX = this.playerX;
+    this.prevPlayerY = this.playerY;
+    this.prevPlayerZ = this.playerZ;
+
     if (this.powerUps.magnetTimer > 0) {
       this.powerUps.magnetTimer = Math.max(0, this.powerUps.magnetTimer - dt);
     }
@@ -568,10 +714,7 @@ export class GameEngine {
         ? SLOWMO_TIME_SCALE
         : 1.0;
 
-    // Update road traffic & city rail crossings continuously (including lively Title screen!)
     this.stepTrafficAndRails(dt * trafficTimeScale);
-
-    // Update procedural audio groove
     this.audio.update(dt);
 
     if (this.state === 'PLAYING') {
@@ -579,17 +722,33 @@ export class GameEngine {
       this.stepPlayerPlaying(dt);
     } else if (this.state === 'CRASHING') {
       this.crashTimer += dt;
+      // Drop mid-hop pancake crash cleanly down onto lane surface (never float!)
+      if (this.activeCrashKind === 'pancake') {
+        const floorY = this.getSurfaceHeightForRow(this.currentRow);
+        if (this.playerY > floorY) {
+          this.playerY = Math.max(floorY, this.playerY - 14.0 * dt);
+        }
+      }
       if (this.crashTimer >= 1.2) {
         this.finishRunToGameOver();
       }
     } else if (this.state === 'HAWK_SNATCH') {
       const hawkState = this.hawk.update(dt);
-      if (hawkState.carryingChicken) {
-        this.chicken.root.position.set(
-          hawkState.position.x,
-          hawkState.position.y - 0.65,
-          hawkState.position.z,
+      if (hawkState.justGrabbed) {
+        this.chicken.setHawkCarried(true);
+        this.particles.burstFeathers(
+          this.playerX,
+          0.7,
+          this.playerZ,
+          26,
+          this.activeSkin.featherColors,
+          1.15,
         );
+      }
+      if (hawkState.carryingChicken) {
+        this.playerX = hawkState.position.x;
+        this.playerY = hawkState.position.y - 0.65;
+        this.playerZ = hawkState.position.z;
       }
       if (hawkState.done) {
         this.hawk.hide();
@@ -599,7 +758,6 @@ export class GameEngine {
       this.gameOverElapsed += dt;
     }
 
-    // Update camera & atmosphere
     this.cameraRig.update(
       dt,
       this.playerX,
@@ -618,14 +776,12 @@ export class GameEngine {
   }
 
   private stepPlayerPlaying(dt: number): void {
-    // Hold-to-crouch anticipation progression
     if (this.isCrouching && !this.isHopping) {
       this.crouchCharge = Math.min(1, this.crouchCharge + dt * 5.2);
     } else {
       this.crouchCharge = Math.max(0, this.crouchCharge - dt * 9.0);
     }
 
-    // Advance active hop arc
     if (this.isHopping) {
       this.hopElapsed += dt;
       const t = Math.min(1, this.hopElapsed / HOP_DURATION);
@@ -644,16 +800,15 @@ export class GameEngine {
         this.currentCol = this.hopTargetCol;
 
         this.chicken.triggerLandingImpact();
+        this.audio.playLand();
         this.particles.burstDust(this.playerX, 0.06, this.playerZ, 6);
 
-        // Register progress & stream new lanes ahead
         const advanced = this.scoreSystem.registerRow(this.currentRow);
         if (advanced) {
           this.ensureRowsAround(this.currentRow);
           this.checkZoneTransition(this.currentRow);
         }
 
-        // Fire buffered tap/swipe immediately for ultra-responsive feel
         if (this.bufferedDir) {
           const next = this.bufferedDir;
           this.bufferedDir = null;
@@ -664,50 +819,47 @@ export class GameEngine {
       this.idleTimer += dt;
     }
 
-    this.chicken.root.position.set(this.playerX, this.playerY, this.playerZ);
-
-    // Evaluate vehicle collisions, near-misses, corn & power-up pickups
     const outcome = evaluateCollisions(
       {
         x: this.playerX,
         z: this.playerZ,
+        prevX: this.prevPlayerX,
+        prevZ: this.prevPlayerZ,
         row: this.currentRow,
         col: this.currentCol,
         isHopping: this.isHopping,
         hopProgress: this.isHopping ? this.hopElapsed / HOP_DURATION : 0,
+        hopStartRow: this.hopStartRow,
       },
       this.lanes,
       this.powerUps,
       dt,
     );
 
-    // Proximity car honks
     for (const hv of outcome.honkVehicles) {
       const heavy = hv.archetype === 'bus' || hv.archetype === 'semi';
       this.audio.playHorn(heavy);
     }
 
-    // Golden Corn pickups
     for (const corn of outcome.collectedCorn) {
       this.scoreSystem.registerCorn(1);
       this.save.totalCorn += 1;
+      persistSave(this.save);
       this.audio.playCorn();
       this.haptics.corn();
       this.particles.burstSparkles(corn.x, 0.65, corn.z, 12, 0xffca3a);
       this.spawnCallout(corn.x, 1.3, corn.z, '+1 CORN', 'corn');
     }
 
-    // Power-Up pickups
     for (const p of outcome.collectedPowerUps) {
       this.activatePowerUp(p.type, p.x, p.z);
     }
 
-    // Near-Miss combo triggers!
+    // Fluid Near-Miss juice (no full freeze hitstop so multi-lane hops stay crisp!)
     if (outcome.nearMissCount > 0 && outcome.nearMissPosition) {
       const { multiplier, bonusAwarded } = this.scoreSystem.registerNearMiss(
         outcome.nearMissCount,
       );
-      this.hitstopTimer = 0.042;
       this.cameraRig.triggerNearMissPulse();
       this.chicken.triggerCluck();
       this.audio.playNearMiss(multiplier);
@@ -730,11 +882,11 @@ export class GameEngine {
       );
     }
 
-    // Shield Save!
+    // Shield Save with active safe rescue bounce-hop out of the vehicle's lane!
     if (outcome.shieldConsumed) {
       this.powerUps.shield = false;
       this.powerUps.invulnTimer = SHIELD_INVULN_DURATION;
-      this.hitstopTimer = 0.065;
+      this.hitstopTimer = 0.055;
       this.cameraRig.addShake(0.65);
       this.audio.playShieldSave();
       this.haptics.powerUp();
@@ -748,13 +900,18 @@ export class GameEngine {
         1.0,
       );
       this.spawnCallout(this.playerX, 1.7, this.playerZ, 'SHIELD SAVED!', 'shield');
+
+      const rescue = this.findSafeRescueTile(outcome.hitRow);
+      this.bufferedDir = null;
+      this.launchHop(rescue.row, rescue.col, false);
       return;
     }
 
-    // Fatal Collision!
     if (outcome.hit && outcome.crashKind) {
       this.state = 'CRASHING';
       this.crashTimer = 0;
+      this.activeCrashKind = outcome.crashKind;
+      this.input.setEnabled(false);
       this.audio.setGroovePlaying(false);
       this.audio.setSlowMo(false);
       this.powerUps.slowmoTimer = 0;
@@ -780,37 +937,65 @@ export class GameEngine {
         this.activeSkin.featherColors,
         1.35,
       );
-      this.particles.stampSkidMarks(this.playerX, this.playerZ);
+
+      // Stamp asphalt skid marks only when hit by a road vehicle
+      const hitLane = this.lanes.get(outcome.hitRow);
+      if (outcome.hitVehicle && hitLane?.type === 'road') {
+        this.particles.stampSkidMarks(
+          outcome.hitVehicle.x,
+          -outcome.hitRow * TILE_SIZE,
+        );
+      }
       return;
     }
 
-    // Anti-Camping Danger Indicator & Swooping Hawk Trigger
+    // Anti-Camping Danger Indicator & Swooping Hawk Trigger (never interrupts mid-hop!)
     const rowsBehind = this.cameraRig.getRowBehindOffset(this.playerZ);
     const idleRatio = Math.max(0, (this.idleTimer - 4.2) / (IDLE_HAWK_TIMEOUT - 4.2));
-    const behindRatio = Math.max(0, (rowsBehind - 2.3) / (CAMERA_BEHIND_KILL_ROWS - 2.3));
+    const behindRatio = Math.max(
+      0,
+      (rowsBehind - 2.3) / (CAMERA_BEHIND_KILL_ROWS - 2.3),
+    );
     this.dangerIntensity = Math.min(1, Math.max(idleRatio, behindRatio));
 
     if (
+      !this.isHopping &&
       this.scoreSystem.farthestRow >= 1 &&
       (this.idleTimer >= IDLE_HAWK_TIMEOUT || rowsBehind >= CAMERA_BEHIND_KILL_ROWS)
     ) {
       this.state = 'HAWK_SNATCH';
       this.crashHeadline = 'SNATCHED BY A HAWK!';
       this.dangerIntensity = 0;
+      this.input.setEnabled(false);
       this.audio.setGroovePlaying(false);
       this.audio.setSlowMo(false);
       this.audio.playHawkScreech();
       this.haptics.crash();
       this.hawk.startSwoop(this.playerX, this.playerZ);
-      this.particles.burstFeathers(
-        this.playerX,
-        0.7,
-        this.playerZ,
-        24,
-        this.activeSkin.featherColors,
-        1.1,
-      );
     }
+  }
+
+  private findSafeRescueTile(hitRow: number): { row: number; col: number } {
+    const candidates: Array<{ row: number; col: number }> = [
+      { row: this.hopStartRow, col: this.hopStartCol },
+      { row: hitRow - 1, col: this.currentCol },
+      { row: hitRow + 1, col: this.currentCol },
+    ];
+    for (const cand of candidates) {
+      if (cand.row < -2 || cand.row === hitRow) continue;
+      const lane = this.lanes.get(cand.row);
+      if (!lane || !lane.blockedCols.has(cand.col)) {
+        return cand;
+      }
+      // Look for an open neighboring column on that safe row
+      for (const dc of [-1, 1, -2, 2]) {
+        const c = cand.col + dc;
+        if (c >= PLAYABLE_MIN_COL && c <= PLAYABLE_MAX_COL && !lane.blockedCols.has(c)) {
+          return { row: cand.row, col: c };
+        }
+      }
+    }
+    return { row: Math.max(0, hitRow - 1), col: this.currentCol };
   }
 
   private activatePowerUp(type: PowerUpType, x: number, z: number): void {
@@ -834,6 +1019,7 @@ export class GameEngine {
   }
 
   private stepTrafficAndRails(dt: number): void {
+    const span = VEHICLE_WRAP_X * 2;
     this.exhaustAccumulator += dt * this.quality.profile.ambientParticleScale;
     const emitExhaustThisStep = this.exhaustAccumulator >= 0.14;
     if (emitExhaustThisStep) this.exhaustAccumulator = 0;
@@ -845,29 +1031,39 @@ export class GameEngine {
       const laneZ = -lane.row * TILE_SIZE;
 
       if (lane.type === 'road') {
+        // Sync lane-wide braking so trailing vehicles never drive through a braking car
+        let laneBrakeFactor = 1.0;
         for (const v of lane.vehicles) {
-          const brakeScale = v.brakingTimer > 0 ? Math.max(0.08, 1 - v.brakingTimer) : 1;
+          if (v.brakingTimer > 0) {
+            const factor = Math.max(0.12, 1 - v.brakingTimer);
+            if (factor < laneBrakeFactor) laneBrakeFactor = factor;
+          }
+        }
+
+        for (const v of lane.vehicles) {
+          v.prevX = v.x;
           if (v.brakingTimer > 0) {
             v.brakingTimer = Math.max(0, v.brakingTimer - dt);
           }
 
-          const moveSpeed = v.speed * brakeScale;
+          const moveSpeed = v.speed * laneBrakeFactor;
           v.x += v.direction * moveSpeed * dt;
           v.wheelAngle += (moveSpeed * dt) / 0.28;
           v.bobPhase += dt * (8.5 + moveSpeed * 0.45);
 
-          // Wrap vehicle seamlessly around off-screen boundary
+          // Exact modulo wrap preserves mathematically fair gaps without drift
           if (v.direction === 1 && v.x > VEHICLE_WRAP_X) {
-            v.x = -VEHICLE_WRAP_X;
+            v.x -= span;
+            v.prevX = v.x;
             v.nearMissAwarded = false;
             v.honked = false;
           } else if (v.direction === -1 && v.x < -VEHICLE_WRAP_X) {
-            v.x = VEHICLE_WRAP_X;
+            v.x += span;
+            v.prevX = v.x;
             v.nearMissAwarded = false;
             v.honked = false;
           }
 
-          // Subtle tailpipe exhaust puffs on nearby vehicles
           if (
             emitExhaustThisStep &&
             Math.abs(lane.row - this.currentRow) <= 6 &&
@@ -875,10 +1071,9 @@ export class GameEngine {
             Math.random() < 0.28
           ) {
             const tailX = v.x - v.direction * (v.length * 0.5 + 0.12);
-            this.particles.emitExhaust(tailX, 0.28, laneZ, v.direction);
+            this.particles.emitExhaust(tailX, 0.24, laneZ, v.direction);
           }
 
-          // Feed curious idle head-glance toward nearest car 1–2 rows ahead
           if (lane.row >= this.currentRow && lane.row <= this.currentRow + 2) {
             const dx = v.x - this.playerX;
             const d = Math.abs(dx);
@@ -893,8 +1088,12 @@ export class GameEngine {
         const nearPlayer = Math.abs(lane.row - this.currentRow) <= 10;
 
         if (r.active) {
+          r.prevTrainX = r.trainX;
           r.trainX += r.direction * RAIL_TRAIN_SPEED * dt;
-          if (Math.abs(lane.row - this.currentRow) <= 2 && Math.abs(r.trainX - this.playerX) < 12) {
+          if (
+            Math.abs(lane.row - this.currentRow) <= 2 &&
+            Math.abs(r.trainX - this.playerX) < 12
+          ) {
             this.cameraRig.addShake(0.16);
           }
           if (
@@ -917,6 +1116,10 @@ export class GameEngine {
           if (r.warningTimer <= 0) {
             r.active = true;
             r.trainX = -r.direction * (VEHICLE_WRAP_X + RAIL_TRAIN_LENGTH * 0.65);
+            r.prevTrainX = r.trainX;
+            if (nearPlayer && this.state === 'PLAYING') {
+              this.audio.playTramWhoosh();
+            }
           }
         } else {
           r.cooldown -= dt;
@@ -931,9 +1134,18 @@ export class GameEngine {
     this.chicken.setTrafficGlance(closestCarDeltaX);
   }
 
-  private updateVisuals(dt: number): void {
+  private updateVisuals(dt: number, interpAlpha: number): void {
     this.materials.updateTimeEffects(dt, this.sceneManager.currentDuskFactor);
     this.particles.update(dt);
+
+    // Smoothly interpolate chicken position for silky 90Hz/120Hz/144Hz monitors
+    const ix = this.prevPlayerX + (this.playerX - this.prevPlayerX) * interpAlpha;
+    const iy = this.prevPlayerY + (this.playerY - this.prevPlayerY) * interpAlpha;
+    const iz = this.prevPlayerZ + (this.playerZ - this.prevPlayerZ) * interpAlpha;
+    this.chicken.root.position.set(ix, iy, iz);
+
+    const surfaceY = this.getSurfaceHeightForRow(this.currentRow);
+    this.chicken.syncGroundShadow(ix, iz, Math.max(0, iy - surfaceY), surfaceY);
 
     const hopProgress = this.isHopping
       ? Math.min(1, this.hopElapsed / HOP_DURATION)
@@ -946,16 +1158,30 @@ export class GameEngine {
       this.powerUps,
     );
 
+    const cullHalfWidth = this.cameraRig.getCullHalfWidth();
+    const focusX = this.cameraRig.focusX;
     for (const visual of this.laneVisuals.values()) {
-      this.laneViewBuilder.updateVisual(visual, this.elapsedTime, dt);
+      this.laneViewBuilder.updateVisual(
+        visual,
+        this.elapsedTime,
+        dt,
+        interpAlpha,
+        cullHalfWidth,
+        focusX,
+      );
     }
+  }
+
+  private getSurfaceHeightForRow(row: number): number {
+    const lane = this.lanes.get(row);
+    if (!lane) return 0.03;
+    return lane.type === 'road' || lane.type === 'rail' ? ROAD_TOP_Y : 0.03;
   }
 
   private ensureRowsAround(centerRow: number): void {
     const minRow = centerRow - ROWS_BEHIND_PLAYER;
     const maxRow = centerRow + ROWS_AHEAD_PLAYER;
 
-    // Recycle rows far behind the camera
     for (const [row, visual] of this.laneVisuals.entries()) {
       if (row < minRow) {
         this.laneViewBuilder.releaseVisual(visual);
@@ -964,7 +1190,6 @@ export class GameEngine {
       }
     }
 
-    // Generate & attach new rows ahead
     for (let r = minRow; r <= maxRow; r++) {
       if (this.lanes.has(r)) continue;
       const data = this.worldGen.generateRow(r);
@@ -992,19 +1217,29 @@ export class GameEngine {
     }
   }
 
+  private flushProgressToSave(): void {
+    let changed = false;
+    if (this.scoreSystem.score > this.save.highScore) {
+      this.save.highScore = this.scoreSystem.score;
+      changed = true;
+    }
+    if (this.scoreSystem.runBestCombo > this.save.bestCombo) {
+      this.save.bestCombo = this.scoreSystem.runBestCombo;
+      changed = true;
+    }
+    if (changed || this.scoreSystem.runCorn > 0) {
+      persistSave(this.save);
+      this.listeners.onSaveChanged(this.save);
+    }
+  }
+
   private finishRunToGameOver(): void {
     this.state = 'GAME_OVER';
     this.gameOverElapsed = 0;
     this.dangerIntensity = 0;
+    this.input.setEnabled(false);
 
-    if (this.scoreSystem.score > this.save.highScore) {
-      this.save.highScore = this.scoreSystem.score;
-    }
-    if (this.scoreSystem.runBestCombo > this.save.bestCombo) {
-      this.save.bestCombo = this.scoreSystem.runBestCombo;
-    }
-    persistSave(this.save);
-    this.listeners.onSaveChanged(this.save);
+    this.flushProgressToSave();
     this.emitHud();
   }
 
@@ -1023,38 +1258,59 @@ export class GameEngine {
 
   private applyQualityProfile(): void {
     const profile = this.quality.profile;
-    this.sceneManager.applyQuality(profile.maxDpr, profile.shadowMapSize);
+    this.sceneManager.applyQuality(
+      profile.maxDpr,
+      profile.shadowMapSize,
+      profile.shadowFrustumHalfSize,
+    );
   }
 
   private emitHud(): void {
     const zoneInfo = getZoneInfoForRow(Math.max(0, this.currentRow));
-    this.listeners.onHudUpdate({
-      state: this.state,
-      score: this.scoreSystem.score,
-      highScore: Math.max(this.save.highScore, this.scoreSystem.highScore),
-      totalCorn: this.save.totalCorn,
-      runCorn: this.scoreSystem.runCorn,
-      runNearMisses: this.scoreSystem.runNearMisses,
-      isNewBest: this.scoreSystem.isNewBest,
-      zoneShortLabel: zoneInfo.zone.shortLabel,
-      comboMultiplier: this.scoreSystem.comboMultiplier,
-      comboNormalized: this.scoreSystem.comboNormalized,
-      powerUps: { ...this.powerUps },
-      dangerIntensity: this.dangerIntensity,
-      slowMoActive: this.powerUps.slowmoTimer > 0 && this.state === 'PLAYING',
-      crashHeadline: this.crashHeadline,
-      fps: this.quality.fps,
-      qualityTier: this.quality.profile.tierLabel,
-    });
+    const snap = this.hudSnapshot;
+    snap.state = this.state;
+    snap.settingsOpen = this.settingsOpen;
+    snap.score = this.scoreSystem.score;
+    snap.highScore = Math.max(this.save.highScore, this.scoreSystem.highScore);
+    snap.totalCorn = this.save.totalCorn;
+    snap.runCorn = this.scoreSystem.runCorn;
+    snap.runNearMisses = this.scoreSystem.runNearMisses;
+    snap.isNewBest = this.scoreSystem.isNewBest;
+    snap.zoneShortLabel = zoneInfo.zone.shortLabel;
+    snap.comboMultiplier = this.scoreSystem.comboMultiplier;
+    snap.comboNormalized = this.scoreSystem.comboNormalized;
+    snap.powerUps.shield = this.powerUps.shield;
+    snap.powerUps.magnetTimer = this.powerUps.magnetTimer;
+    snap.powerUps.slowmoTimer = this.powerUps.slowmoTimer;
+    snap.powerUps.invulnTimer = this.powerUps.invulnTimer;
+    snap.dangerIntensity = this.dangerIntensity;
+    snap.slowMoActive = this.powerUps.slowmoTimer > 0 && this.state === 'PLAYING';
+    snap.crashHeadline = this.crashHeadline;
+    snap.fps = this.quality.fps;
+    snap.qualityTier = this.quality.profile.tierLabel;
+    this.listeners.onHudUpdate(snap);
   }
 
   private handleResize = (): void => {
     this.sceneManager.resize(this.cameraRig.camera);
   };
 
-  private handleVisibilityChange = (): void => {
-    if (document.hidden && this.state === 'PLAYING') {
+  private handleWindowBlur = (): void => {
+    if (this.state === 'PLAYING') {
       this.togglePause();
+    }
+  };
+
+  private handlePageHide = (): void => {
+    this.flushProgressToSave();
+  };
+
+  private handleVisibilityChange = (): void => {
+    if (document.hidden) {
+      this.flushProgressToSave();
+      if (this.state === 'PLAYING') {
+        this.togglePause();
+      }
     }
   };
 }

@@ -399,4 +399,11 @@ export class ParticleSystem {
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
   }
+
+  public dispose(): void {
+    for (const m of [this.featherMesh, this.puffMesh, this.sparkleMesh, this.skidMesh]) {
+      m.geometry.dispose();
+      (m.material as THREE.Material).dispose();
+    }
+  }
 }

@@ -224,7 +224,8 @@ body {
   font-weight: 700;
   color: #ffffff;
   font-variant-numeric: tabular-nums;
-  text-shadow: 0 4px 0 rgba(20, 29, 46, 0.28), 0 8px 18px rgba(20, 29, 46, 0.26);
+  -webkit-text-stroke: 1.5px rgba(20, 29, 46, 0.32);
+  text-shadow: 0 4px 0 rgba(20, 29, 46, 0.34), 0 8px 18px rgba(20, 29, 46, 0.28);
 }
 
 .score-block__meta {
@@ -427,6 +428,10 @@ body {
     width: max-content;
     max-width: calc(100vw - 32px);
   }
+
+  .zone-banner {
+    top: calc(var(--safe-top) + 124px);
+  }
 }
 
 /* Optional Mobile D-Pad */
@@ -579,22 +584,28 @@ body {
 
 .controls-hint {
   margin: 2px 0 0;
-  font-size: 0.82rem;
+  padding: 5px 14px;
+  border-radius: var(--radius-pill);
+  background: rgba(20, 29, 46, 0.36);
+  backdrop-filter: blur(6px);
+  font-size: 0.8rem;
   font-weight: 600;
-  color: rgba(255, 255, 255, 0.92);
-  text-shadow: 0 2px 8px rgba(20, 29, 46, 0.55);
+  color: rgba(255, 255, 255, 0.96);
   text-align: center;
 }
 
-.controls-hint__mobile {
+.controls-hint__mobile,
+.cta-label__mobile {
   display: none;
 }
 
 @media (hover: none) and (pointer: coarse), (max-width: 640px) {
-  .controls-hint__pc {
+  .controls-hint__pc,
+  .cta-label__pc {
     display: none;
   }
-  .controls-hint__mobile {
+  .controls-hint__mobile,
+  .cta-label__mobile {
     display: inline;
   }
 }

@@ -8,8 +8,6 @@ import { TILE_SIZE } from '../game/constants';
  */
 export class CameraRig {
   public readonly camera: THREE.PerspectiveCamera;
-
-  /** Tracks the creeping forward camera row anchor */
   public scrollZ = 0;
 
   private readonly baseOffset = new THREE.Vector3(5.2, 14.8, 11.4);
@@ -26,13 +24,22 @@ export class CameraRig {
     this.snapTo(0, 0);
   }
 
+  public get focusX(): number {
+    return this.currentTarget.x;
+  }
+
+  public getCullHalfWidth(): number {
+    return this.camera.aspect < 0.85 ? 19 : 26;
+  }
+
   public snapTo(playerX: number, playerZ: number): void {
     this.scrollZ = playerZ;
-    this.currentTarget.set(playerX * 0.52, 0, playerZ - 2.6);
+    const xTrack = this.camera.aspect < 0.85 ? 0.78 : 0.56;
+    this.currentTarget.set(playerX * xTrack, 0, playerZ - 2.6);
     this.desiredTarget.copy(this.currentTarget);
     this.fovKick = 0;
     this.shakeIntensity = 0;
-    this.applyTransform(1);
+    this.applyTransform(this.camera.aspect);
   }
 
   public addShake(intensity: number): void {
@@ -40,12 +47,9 @@ export class CameraRig {
   }
 
   public triggerNearMissPulse(): void {
-    this.fovKick = -2.8;
+    this.fovKick = -2.4;
   }
 
-  /**
-   * Advances camera follow and optional forward creeping pressure.
-   */
   public update(
     dt: number,
     playerX: number,
@@ -55,10 +59,8 @@ export class CameraRig {
     timeScale: number,
   ): void {
     if (isPlaying && farthestRow >= 2) {
-      // Gentle creeping forward scroll accelerating gradually with score
       const creepSpeed = (1.05 + Math.min(2.2, farthestRow * 0.012)) * timeScale;
       this.scrollZ -= creepSpeed * dt;
-      // Catch up cleanly whenever player hops ahead of creeping scroll
       if (playerZ < this.scrollZ) {
         this.scrollZ += (playerZ - this.scrollZ) * (1 - Math.exp(-5.5 * dt));
       }
@@ -67,12 +69,13 @@ export class CameraRig {
     }
 
     const focusZ = Math.min(this.scrollZ, playerZ);
-    this.desiredTarget.set(playerX * 0.52, 0, focusZ - 2.8);
+    // Stronger lateral tracking on portrait mobile so col = ±6 never clips edge sightlines
+    const xTrack = this.camera.aspect < 0.85 ? 0.78 : 0.56;
+    this.desiredTarget.set(playerX * xTrack, 0, focusZ - 2.8);
 
-    const smooth = 1 - Math.exp(-6.8 * dt);
+    const smooth = 1 - Math.exp(-7.2 * dt);
     this.currentTarget.lerp(this.desiredTarget, smooth);
 
-    // Decay near-miss FOV pulse & screen shake
     this.fovKick *= Math.exp(-9.0 * dt);
     if (this.shakeIntensity > 0.005) {
       this.shakeTime += dt * 42;
@@ -85,15 +88,13 @@ export class CameraRig {
   }
 
   public getRowBehindOffset(playerZ: number): number {
-    // Positive value means player has fallen behind the camera anchor
     return (playerZ - this.scrollZ) / TILE_SIZE;
   }
 
   private applyTransform(aspect: number): void {
-    // On portrait mobile screens, smoothly zoom back so oncoming traffic lanes stay visible
     const safeAspect = Math.max(0.42, aspect || 1);
     const portraitZoom =
-      safeAspect < 0.9 ? Math.min(1.52, 0.9 / safeAspect) : 1.0;
+      safeAspect < 0.9 ? Math.min(1.64, 0.94 / safeAspect) : 1.0;
 
     const shakeX =
       this.shakeIntensity > 0
@@ -116,10 +117,6 @@ export class CameraRig {
       this.camera.updateProjectionMatrix();
     }
 
-    this.camera.lookAt(
-      this.currentTarget.x,
-      0.3,
-      this.currentTarget.z,
-    );
+    this.camera.lookAt(this.currentTarget.x, 0.3, this.currentTarget.z);
   }
 }

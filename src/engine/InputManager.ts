@@ -3,16 +3,22 @@ import type { Direction } from '../game/types';
 export interface InputCallbacks {
   onMove: (dir: Direction) => void;
   onCrouchChange: (crouching: boolean) => void;
+  onEscape: () => void;
   onPauseToggle: () => void;
   onQuickRestart: () => void;
   onAnyUserGesture: () => void;
 }
 
 const SWIPE_THRESHOLD_PX = 24;
+const KEY_HOLD_REPEAT_MS = 185;
 
 /**
- * Unified PC keyboard + mobile tap/swipe + hold-to-crouch + optional D-Pad
- * input controller with zero accidental scroll interference.
+ * Ultra-responsive PC keyboard + mobile tap/swipe/hold-to-crouch input manager:
+ * - Keyboard movement fires IMMEDIATELY on `keydown` (zero keyup latency!)
+ *   with crisp timed hold-repeat and clean rollover handling.
+ * - Optional keyboard crouch anticipation on Shift / C.
+ * - Mobile touch supports press-and-hold crouch -> release-to-hop + instant 4-way swipe.
+ * - Resets all active inputs cleanly on disable, pause, or window blur.
  */
 export class InputManager {
   private readonly targetEl: HTMLElement;
@@ -22,7 +28,9 @@ export class InputManager {
   private pointerStartX = 0;
   private pointerStartY = 0;
   private swipeConsumed = false;
-  private heldMoveKey: string | null = null;
+  private activeKeyDir: Direction | null = null;
+  private activeKeyCode: string | null = null;
+  private repeatTimerId: number | null = null;
   private enabled = true;
 
   constructor(targetEl: HTMLElement, callbacks: InputCallbacks) {
@@ -31,6 +39,7 @@ export class InputManager {
 
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('blur', this.handleWindowBlur);
 
     this.targetEl.addEventListener('pointerdown', this.handlePointerDown, {
       passive: false,
@@ -45,10 +54,17 @@ export class InputManager {
   public setEnabled(value: boolean): void {
     this.enabled = value;
     if (!value) {
-      this.activePointerId = null;
-      this.heldMoveKey = null;
-      this.callbacks.onCrouchChange(false);
+      this.clearAllState();
     }
+  }
+
+  public clearAllState(): void {
+    this.activePointerId = null;
+    this.swipeConsumed = false;
+    this.activeKeyDir = null;
+    this.activeKeyCode = null;
+    this.stopKeyRepeat();
+    this.callbacks.onCrouchChange(false);
   }
 
   public triggerDirection(dir: Direction): void {
@@ -58,8 +74,10 @@ export class InputManager {
   }
 
   public destroy(): void {
+    this.stopKeyRepeat();
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('blur', this.handleWindowBlur);
     this.targetEl.removeEventListener('pointerdown', this.handlePointerDown);
     window.removeEventListener('pointermove', this.handlePointerMove);
     window.removeEventListener('pointerup', this.handlePointerUp);
@@ -96,17 +114,55 @@ export class InputManager {
     return dy > 0 ? 'down' : 'up';
   }
 
+  private startKeyRepeat(): void {
+    this.stopKeyRepeat();
+    this.repeatTimerId = window.setInterval(() => {
+      if (!this.enabled || !this.activeKeyDir) {
+        this.stopKeyRepeat();
+        return;
+      }
+      this.callbacks.onMove(this.activeKeyDir);
+    }, KEY_HOLD_REPEAT_MS);
+  }
+
+  private stopKeyRepeat(): void {
+    if (this.repeatTimerId !== null) {
+      window.clearInterval(this.repeatTimerId);
+      this.repeatTimerId = null;
+    }
+  }
+
+  private handleWindowBlur = (): void => {
+    this.clearAllState();
+  };
+
   private handleKeyDown = (e: KeyboardEvent): void => {
     this.callbacks.onAnyUserGesture();
 
-    if (e.code === 'Escape' || e.code === 'KeyP') {
+    if (e.code === 'Escape') {
+      e.preventDefault();
+      this.callbacks.onEscape();
+      return;
+    }
+
+    if (e.code === 'KeyP') {
       e.preventDefault();
       this.callbacks.onPauseToggle();
       return;
     }
 
     if (e.code === 'KeyR') {
-      this.callbacks.onQuickRestart();
+      if (!e.repeat) {
+        this.callbacks.onQuickRestart();
+      }
+      return;
+    }
+
+    // Optional keyboard crouch anticipation (Shift / C)
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.code === 'KeyC') {
+      if (this.enabled && !e.repeat) {
+        this.callbacks.onCrouchChange(true);
+      }
       return;
     }
 
@@ -114,33 +170,40 @@ export class InputManager {
     if (!dir) return;
 
     e.preventDefault();
-    if (!this.enabled) return;
-
-    // Pressing Space/WASD/Arrows starts crouch anticipation on press & hops crisply on keyup,
-    // OR repeats cleanly if held for rapid navigation
     if (e.repeat) return;
 
-    this.heldMoveKey = e.code;
-    this.callbacks.onCrouchChange(true);
-  };
-
-  private handleKeyUp = (e: KeyboardEvent): void => {
-    const dir = InputManager.mapKeyToDirection(e.code);
-    if (!dir) return;
-
-    if (this.heldMoveKey === e.code) {
-      this.heldMoveKey = null;
-      this.callbacks.onCrouchChange(false);
+    // Allow Spacebar quick-retry even if Game Over temporarily disables directional movement
+    if (e.code === 'Space' && !this.enabled) {
+      this.callbacks.onQuickRestart();
+      return;
     }
 
     if (!this.enabled) return;
+
+    // Instant hop on keydown (zero keyup lag!) + timed hold repeat
+    this.activeKeyCode = e.code;
+    this.activeKeyDir = dir;
+    this.callbacks.onCrouchChange(false);
     this.callbacks.onMove(dir);
+    this.startKeyRepeat();
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.code === 'KeyC') {
+      this.callbacks.onCrouchChange(false);
+      return;
+    }
+
+    if (this.activeKeyCode === e.code) {
+      this.activeKeyCode = null;
+      this.activeKeyDir = null;
+      this.stopKeyRepeat();
+    }
   };
 
   private handlePointerDown = (e: PointerEvent): void => {
-    // Ignore clicks on UI buttons or modals
     const target = e.target as HTMLElement | null;
-    if (target && target.closest('button, input, .panel, .dpad')) {
+    if (target && target.closest('button, input, .panel, .dpad, .overlay--modal, .overlay--sheet')) {
       return;
     }
 
@@ -175,7 +238,6 @@ export class InputManager {
 
     if (!this.enabled) return;
     if (!this.swipeConsumed) {
-      // Crisp Tap anywhere on canvas = Hop Forward!
       this.callbacks.onMove('up');
     }
     this.swipeConsumed = false;

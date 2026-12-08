@@ -248,8 +248,10 @@ export class WorldGenerator {
       }
 
       if (isOuter) {
-        // Dense scenic framing on outer edges
-        if (this.rng() < 0.62) {
+        const isEdgeBorder =
+          col === PLAYABLE_MIN_COL - 1 || col === PLAYABLE_MAX_COL + 1;
+        // Always frame the playable border; keep far flanks light for 60FPS mobile perf
+        if (isEdgeBorder || this.rng() < 0.42) {
           props.push(this.makeProp(col, this.pickPropKind(zone, type, true), true));
           blockedCols.add(col);
         }
@@ -367,12 +369,14 @@ export class WorldGenerator {
   private buildRailRow(row: number, zoneId: ZoneId, tier: number): LaneData {
     const direction: 1 | -1 = this.rng() < 0.5 ? 1 : -1;
     const initialCooldown = 2.5 + this.rng() * 3.8;
+    const startTrainX = -direction * (VEHICLE_WRAP_X + RAIL_TRAIN_LENGTH);
     const rail: RailState = {
       cooldown: initialCooldown,
       warningTimer: 0,
       active: false,
       direction,
-      trainX: -direction * (VEHICLE_WRAP_X + RAIL_TRAIN_LENGTH),
+      trainX: startTrainX,
+      prevTrainX: startTrainX,
       bellAccumulator: 0,
       nearMissAwarded: false,
     };
@@ -435,6 +439,7 @@ export class WorldGenerator {
         id: this.nextVehicleId++,
         archetype,
         x: nextCenter,
+        prevX: nextCenter,
         length: spec.length,
         width: spec.width,
         speed,
@@ -443,6 +448,7 @@ export class WorldGenerator {
         nearMissAwarded: false,
         honked: false,
         brakingTimer: 0,
+        brakingDuration: 0.85,
         wheelAngle: this.rng() * Math.PI * 2,
         bobPhase: this.rng() * Math.PI * 2,
       });
@@ -453,10 +459,12 @@ export class WorldGenerator {
 
     // Guarantee at least one vehicle per road row
     if (vehicles.length === 0) {
+      const x = (this.rng() - 0.5) * 20;
       vehicles.push({
         id: this.nextVehicleId++,
         archetype,
-        x: (this.rng() - 0.5) * 20,
+        x,
+        prevX: x,
         length: spec.length,
         width: spec.width,
         speed,
@@ -465,6 +473,7 @@ export class WorldGenerator {
         nearMissAwarded: false,
         honked: false,
         brakingTimer: 0,
+        brakingDuration: 0.85,
         wheelAngle: 0,
         bobPhase: 0,
       });

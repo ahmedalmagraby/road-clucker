@@ -3,12 +3,16 @@ import type { ActivePowerUps, CrashKind, SkinDefinition } from '../game/types';
 import { MaterialLibrary } from './MaterialLibrary';
 
 /**
- * Highly expressive, articulated procedural 3D Chicken rig supporting
- * 7 custom skins, hold-to-crouch squish, flapping hop arcs, curious
- * traffic-glancing idle, power-up auras, and comedy crash states.
+ * Highly expressive, articulated procedural 3D Chicken rig with:
+ * - Ground contact blob shadow that shrinks smoothly during hops
+ * - Clean leg/foot ground clearance above grass & road surfaces
+ * - Shared geometries (zero GPU leaks when swapping skins!)
+ * - Immediate landing impact squash, crisp readable wing flap,
+ *   obstacle bump recoil, hawk panic-flail, and pancake/tumble crashes.
  */
 export class ChickenModel {
   public readonly root = new THREE.Group();
+  public readonly groundShadow: THREE.Mesh;
 
   private readonly mats: MaterialLibrary;
   private readonly squashGroup = new THREE.Group();
@@ -27,9 +31,45 @@ export class ChickenModel {
   private readonly accessoryGroup = new THREE.Group();
   private readonly dizzyGroup = new THREE.Group();
 
-  // Power-up visual indicators
   private readonly shieldBubble: THREE.Mesh;
   private readonly magnetRing: THREE.Mesh;
+
+  // Shared pre-allocated geometries (disposed only on destroy)
+  private readonly sharedGeos = {
+    torso: new THREE.SphereGeometry(0.46, 16, 14),
+    chest: new THREE.SphereGeometry(0.34, 14, 12),
+    head: new THREE.SphereGeometry(0.32, 16, 14),
+    eye: new THREE.SphereGeometry(0.072, 10, 8),
+    glint: new THREE.SphereGeometry(0.026, 8, 6),
+    upperBeak: new THREE.ConeGeometry(0.125, 0.34, 10),
+    lowerBeak: new THREE.ConeGeometry(0.09, 0.24, 8),
+    wattle: new THREE.SphereGeometry(0.062, 10, 8),
+    wing: new THREE.SphereGeometry(0.24, 12, 10),
+    tailFeather: new THREE.CapsuleGeometry(0.075, 0.18, 6, 8),
+    shin: new THREE.CylinderGeometry(0.048, 0.042, 0.28, 8),
+    toe: new THREE.CapsuleGeometry(0.028, 0.11, 4, 6),
+    combLobe: new THREE.SphereGeometry(0.1, 10, 8),
+    mohawkSpike: new THREE.ConeGeometry(0.068, 0.3, 7),
+    collar: new THREE.TorusGeometry(0.28, 0.045, 8, 16),
+    visor: new THREE.BoxGeometry(0.58, 0.15, 0.22),
+    stalk: new THREE.CylinderGeometry(0.022, 0.022, 0.26, 6),
+    bulb: new THREE.SphereGeometry(0.06, 10, 8),
+    headband: new THREE.TorusGeometry(0.305, 0.055, 8, 20),
+    ribbon: new THREE.BoxGeometry(0.09, 0.03, 0.36),
+    afro: new THREE.SphereGeometry(0.28, 14, 12),
+    shadeLens: new THREE.CylinderGeometry(0.11, 0.11, 0.05, 12),
+    shadeRim: new THREE.TorusGeometry(0.11, 0.018, 6, 14),
+    helmetDome: new THREE.SphereGeometry(0.45, 18, 14),
+    neckRing: new THREE.TorusGeometry(0.32, 0.05, 8, 18),
+    jetpack: new THREE.BoxGeometry(0.42, 0.38, 0.2),
+    crownBase: new THREE.CylinderGeometry(0.2, 0.16, 0.13, 8),
+    crownProng: new THREE.ConeGeometry(0.05, 0.14, 6),
+    crownGem: new THREE.OctahedronGeometry(0.055, 0),
+    shield: new THREE.SphereGeometry(0.95, 20, 14),
+    magnet: new THREE.TorusGeometry(0.86, 0.055, 8, 28),
+    dizzyStar: new THREE.OctahedronGeometry(0.14, 0),
+    shadowQuad: new THREE.PlaneGeometry(1.32, 1.32).rotateX(-Math.PI / 2),
+  };
 
   // Dynamic animation state
   private elapsed = 0;
@@ -38,11 +78,13 @@ export class ChickenModel {
   private peckProgress = 0;
   private cluckOpenTimer = 0;
   private landSquash = 0;
+  private bumpTimer = 0;
   private combJiggle = 0;
   private combVel = 0;
-  private facingYaw = Math.PI; // -Z forward
+  private facingYaw = Math.PI;
   private targetYaw = Math.PI;
   private lookTargetYaw = 0;
+  private hawkCarried = false;
 
   // Crash animation state
   private crashKind: CrashKind | null = null;
@@ -57,45 +99,35 @@ export class ChickenModel {
     this.root.add(this.squashGroup);
     this.squashGroup.add(this.bodyGroup);
 
+    // Crisp radial ground contact shadow (mounted separately on scene by engine)
+    this.groundShadow = new THREE.Mesh(
+      this.sharedGeos.shadowQuad,
+      mats.contactShadowMat,
+    );
+    this.groundShadow.renderOrder = 2;
+
     // Power-up Shield Bubble
-    const shieldGeo = new THREE.SphereGeometry(0.95, 20, 14);
-    const shieldMat = new THREE.MeshStandardMaterial({
-      color: 0xffd166,
-      emissive: 0xffb703,
-      emissiveIntensity: 0.45,
-      transparent: true,
-      opacity: 0.28,
-      roughness: 0.15,
-      depthWrite: false,
-    });
-    this.shieldBubble = new THREE.Mesh(shieldGeo, shieldMat);
-    this.shieldBubble.position.y = 0.78;
+    this.shieldBubble = new THREE.Mesh(this.sharedGeos.shield, mats.shieldBubbleMat);
+    this.shieldBubble.position.y = 0.86;
     this.shieldBubble.visible = false;
     this.root.add(this.shieldBubble);
 
     // Power-up Magnet Ring
-    const magGeo = new THREE.TorusGeometry(0.86, 0.055, 8, 28);
-    const magMat = new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.72,
-    });
-    this.magnetRing = new THREE.Mesh(magGeo, magMat);
+    this.magnetRing = new THREE.Mesh(this.sharedGeos.magnet, mats.magnetRingMat);
     this.magnetRing.rotation.x = Math.PI / 2;
-    this.magnetRing.position.y = 0.18;
+    this.magnetRing.position.y = 0.22;
     this.magnetRing.visible = false;
     this.root.add(this.magnetRing);
 
     // Dizzy orbiting stars for pancake crash
-    const starGeo = new THREE.OctahedronGeometry(0.14, 0);
     const starMat = mats.standard(0xffd166, 0.25, 0.2, 0xffbe0b, 0.8);
     for (let i = 0; i < 3; i++) {
-      const star = new THREE.Mesh(starGeo, starMat);
+      const star = new THREE.Mesh(this.sharedGeos.dizzyStar, starMat);
       const a = (i / 3) * Math.PI * 2;
       star.position.set(Math.cos(a) * 0.55, 0, Math.sin(a) * 0.55);
       this.dizzyGroup.add(star);
     }
-    this.dizzyGroup.position.y = 0.85;
+    this.dizzyGroup.position.y = 0.82;
     this.dizzyGroup.visible = false;
     this.root.add(this.dizzyGroup);
 
@@ -136,74 +168,66 @@ export class ChickenModel {
     const eyeMat = this.mats.standard(0x161a22, 0.12, 0.1);
     const glintMat = this.mats.basic(0xffffff);
 
-    // 1. Plump sculpted body (positioned above legs)
-    const torso = new THREE.Mesh(new THREE.SphereGeometry(0.46, 16, 14), bodyMat);
+    // 1. Plump sculpted body (raised +0.10u so orange legs & feet visibly stand on ground)
+    const torso = new THREE.Mesh(this.sharedGeos.torso, bodyMat);
     torso.scale.set(0.95, 0.9, 1.15);
-    torso.position.set(0, 0.58, 0);
+    torso.position.set(0, 0.68, 0);
     torso.castShadow = true;
     torso.receiveShadow = true;
     this.bodyGroup.add(torso);
 
-    const chest = new THREE.Mesh(new THREE.SphereGeometry(0.34, 14, 12), bellyMat);
-    chest.position.set(0, 0.54, 0.24);
+    const chest = new THREE.Mesh(this.sharedGeos.chest, bellyMat);
+    chest.position.set(0, 0.64, 0.24);
     chest.scale.set(0.92, 0.88, 0.72);
     this.bodyGroup.add(chest);
 
     // 2. Articulated Head Group (+Z is chicken forward in local space)
-    this.headGroup.position.set(0, 0.95, 0.22);
+    this.headGroup.position.set(0, 1.05, 0.22);
     this.bodyGroup.add(this.headGroup);
 
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.32, 16, 14), bodyMat);
+    const head = new THREE.Mesh(this.sharedGeos.head, bodyMat);
     head.scale.set(0.96, 1.02, 0.98);
     head.castShadow = true;
     this.headGroup.add(head);
 
-    // Eyes with bright catchlights
-    const eyeBallGeo = new THREE.SphereGeometry(0.068, 10, 8);
-    const glintGeo = new THREE.SphereGeometry(0.024, 8, 6);
-
-    const lEyeMesh = new THREE.Mesh(eyeBallGeo, eyeMat);
-    const lGlint = new THREE.Mesh(glintGeo, glintMat);
-    lGlint.position.set(0.02, 0.025, 0.055);
+    // Expressive eyes slightly wider for strong 3/4 readability
+    const lEyeMesh = new THREE.Mesh(this.sharedGeos.eye, eyeMat);
+    const lGlint = new THREE.Mesh(this.sharedGeos.glint, glintMat);
+    lGlint.position.set(0.022, 0.026, 0.056);
     this.leftEye.add(lEyeMesh, lGlint);
-    this.leftEye.position.set(0.22, 0.07, 0.19);
+    this.leftEye.position.set(0.24, 0.07, 0.18);
     this.headGroup.add(this.leftEye);
 
-    const rEyeMesh = new THREE.Mesh(eyeBallGeo, eyeMat);
-    const rGlint = new THREE.Mesh(glintGeo, glintMat);
-    rGlint.position.set(-0.02, 0.025, 0.055);
+    const rEyeMesh = new THREE.Mesh(this.sharedGeos.eye, eyeMat);
+    const rGlint = new THREE.Mesh(this.sharedGeos.glint, glintMat);
+    rGlint.position.set(-0.022, 0.026, 0.056);
     this.rightEye.add(rEyeMesh, rGlint);
-    this.rightEye.position.set(-0.22, 0.07, 0.19);
+    this.rightEye.position.set(-0.24, 0.07, 0.18);
     this.headGroup.add(this.rightEye);
 
-    // Articulated Beak (upper + lower jaw)
-    const upperBeak = new THREE.Mesh(
-      new THREE.ConeGeometry(0.115, 0.28, 10),
-      beakMat,
-    );
+    // Articulated Beak (slightly bolder silhouette for 3/4 camera angle)
+    const upperBeak = new THREE.Mesh(this.sharedGeos.upperBeak, beakMat);
     upperBeak.rotation.x = Math.PI / 2;
-    upperBeak.scale.set(1.15, 1.0, 0.72);
-    upperBeak.position.set(0, -0.01, 0.36);
+    upperBeak.scale.set(1.18, 1.0, 0.74);
+    upperBeak.position.set(0, -0.01, 0.39);
     upperBeak.castShadow = true;
     this.headGroup.add(upperBeak);
 
-    this.lowerBeak.position.set(0, -0.06, 0.24);
-    const lowerMesh = new THREE.Mesh(
-      new THREE.ConeGeometry(0.085, 0.21, 8),
-      beakMat,
-    );
+    this.lowerBeak.position.set(0, -0.06, 0.25);
+    const lowerMesh = new THREE.Mesh(this.sharedGeos.lowerBeak, beakMat);
     lowerMesh.rotation.x = Math.PI / 2;
-    lowerMesh.scale.set(1.0, 1.0, 0.6);
-    lowerMesh.position.set(0, 0, 0.09);
+    lowerMesh.scale.set(1.0, 1.0, 0.62);
+    lowerMesh.position.set(0, 0, 0.1);
     this.lowerBeak.add(lowerMesh);
     this.headGroup.add(this.lowerBeak);
 
     // Wobbly Wattle beneath beak
-    this.wattleGroup.position.set(0, -0.14, 0.28);
-    const wattleL = new THREE.Mesh(new THREE.SphereGeometry(0.062, 10, 8), combMat);
+    this.wattleGroup.position.set(0, -0.14, 0.29);
+    const wattleL = new THREE.Mesh(this.sharedGeos.wattle, combMat);
     wattleL.scale.set(0.8, 1.35, 0.8);
     wattleL.position.x = 0.04;
-    const wattleR = wattleL.clone();
+    const wattleR = new THREE.Mesh(this.sharedGeos.wattle, combMat);
+    wattleR.scale.set(0.8, 1.35, 0.8);
     wattleR.position.x = -0.04;
     this.wattleGroup.add(wattleL, wattleR);
     this.headGroup.add(this.wattleGroup);
@@ -216,29 +240,32 @@ export class ChickenModel {
     this.headGroup.add(this.accessoryGroup);
     this.buildAccessory(skin, combMat);
 
-    // 4. Articulated Wings
-    const wingGeo = new THREE.SphereGeometry(0.24, 12, 10);
-    const lWingMesh = new THREE.Mesh(wingGeo, wingMat);
-    lWingMesh.scale.set(0.45, 0.88, 1.32);
-    lWingMesh.position.set(0.08, -0.08, -0.02);
+    // 4. Sculpted swept-back articulated Wings
+    const lWingMesh = new THREE.Mesh(this.sharedGeos.wing, wingMat);
+    lWingMesh.scale.set(0.42, 0.86, 1.34);
+    lWingMesh.position.set(0.06, -0.08, -0.06);
+    lWingMesh.rotation.y = -0.16;
     lWingMesh.castShadow = true;
     this.leftWing.add(lWingMesh);
-    this.leftWing.position.set(0.4, 0.68, 0.02);
+    this.leftWing.position.set(0.39, 0.76, 0.0);
     this.bodyGroup.add(this.leftWing);
 
-    const rWingMesh = new THREE.Mesh(wingGeo, wingMat);
-    rWingMesh.scale.set(0.45, 0.88, 1.32);
-    rWingMesh.position.set(-0.08, -0.08, -0.02);
+    const rWingMesh = new THREE.Mesh(this.sharedGeos.wing, wingMat);
+    rWingMesh.scale.set(0.42, 0.86, 1.34);
+    rWingMesh.position.set(-0.06, -0.08, -0.06);
+    rWingMesh.rotation.y = 0.16;
     rWingMesh.castShadow = true;
     this.rightWing.add(rWingMesh);
-    this.rightWing.position.set(-0.4, 0.68, 0.02);
+    this.rightWing.position.set(-0.39, 0.76, 0.0);
     this.bodyGroup.add(this.rightWing);
 
     // 5. Wagging Tail Fan
-    this.tailGroup.position.set(0, 0.72, -0.44);
-    const tailFeatherGeo = new THREE.CapsuleGeometry(0.075, 0.18, 6, 8);
+    this.tailGroup.position.set(0, 0.82, -0.44);
     for (let i = -1; i <= 1; i++) {
-      const feather = new THREE.Mesh(tailFeatherGeo, i === 0 ? bodyMat : wingMat);
+      const feather = new THREE.Mesh(
+        this.sharedGeos.tailFeather,
+        i === 0 ? bodyMat : wingMat,
+      );
       feather.position.set(i * 0.1, Math.abs(i) * -0.03 + 0.06, -0.06);
       feather.rotation.x = -0.58;
       feather.rotation.z = -i * 0.26;
@@ -247,28 +274,26 @@ export class ChickenModel {
     }
     this.bodyGroup.add(this.tailGroup);
 
-    // 6. Articulated Legs & 3-Toe Feet
+    // 6. Articulated Legs & 3-Toe Feet (feet rest cleanly at y = +0.05 above grass y = +0.03)
     this.buildLeg(this.leftLeg, legMat);
-    this.leftLeg.position.set(0.17, 0.28, 0.02);
+    this.leftLeg.position.set(0.17, 0.36, 0.02);
     this.bodyGroup.add(this.leftLeg);
 
     this.buildLeg(this.rightLeg, legMat);
-    this.rightLeg.position.set(-0.17, 0.28, 0.02);
+    this.rightLeg.position.set(-0.17, 0.36, 0.02);
     this.bodyGroup.add(this.rightLeg);
   }
 
   private buildLeg(target: THREE.Group, legMat: THREE.MeshStandardMaterial): void {
-    const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.04, 0.26, 8), legMat);
-    shin.position.y = -0.12;
-    shin.castShadow = true;
+    const shin = new THREE.Mesh(this.sharedGeos.shin, legMat);
+    shin.position.y = -0.15;
     target.add(shin);
 
-    const toeGeo = new THREE.CapsuleGeometry(0.028, 0.11, 4, 6);
     for (let i = -1; i <= 1; i++) {
-      const toe = new THREE.Mesh(toeGeo, legMat);
+      const toe = new THREE.Mesh(this.sharedGeos.toe, legMat);
       toe.rotation.x = Math.PI / 2;
       toe.rotation.z = i * 0.36;
-      toe.position.set(i * 0.055, -0.25, 0.08);
+      toe.position.set(i * 0.055, -0.29, 0.08);
       target.add(toe);
     }
   }
@@ -277,22 +302,20 @@ export class ChickenModel {
     skin: SkinDefinition,
     combMat: THREE.MeshStandardMaterial,
   ): void {
-    // Default triple-scallop comb unless replaced by mohawk / disco / astro
     if (
       skin.accessory === 'classic' ||
       skin.accessory === 'ninja' ||
       skin.accessory === 'royal'
     ) {
       const lobes = [
-        { z: 0.11, y: 0.04, r: 0.095 },
-        { z: 0.0, y: 0.09, r: 0.11 },
-        { z: -0.11, y: 0.04, r: 0.085 },
+        { z: 0.11, y: 0.04, s: 0.95 },
+        { z: 0.0, y: 0.09, s: 1.1 },
+        { z: -0.11, y: 0.04, s: 0.85 },
       ];
       for (const l of lobes) {
-        const mesh = new THREE.Mesh(new THREE.SphereGeometry(l.r, 10, 8), combMat);
-        mesh.scale.set(0.58, 1.25, 1.0);
+        const mesh = new THREE.Mesh(this.sharedGeos.combLobe, combMat);
+        mesh.scale.set(0.58 * l.s, 1.25 * l.s, l.s);
         mesh.position.set(0, l.y, l.z);
-        mesh.castShadow = true;
         this.combGroup.add(mesh);
       }
     }
@@ -300,15 +323,13 @@ export class ChickenModel {
     if (skin.accessory === 'mohawk') {
       const spikeMat = this.mats.standard(0xff2a6d, 0.35, 0.1, 0xff2a6d, 0.25);
       for (let i = 0; i < 5; i++) {
-        const spike = new THREE.Mesh(new THREE.ConeGeometry(0.065, 0.28, 7), spikeMat);
+        const spike = new THREE.Mesh(this.sharedGeos.mohawkSpike, spikeMat);
         spike.position.set(0, 0.08 + (i === 2 ? 0.05 : 0), 0.18 - i * 0.09);
         spike.rotation.x = 0.28 - i * 0.22;
-        spike.castShadow = true;
         this.combGroup.add(spike);
       }
-      // Studded collar
       const collar = new THREE.Mesh(
-        new THREE.TorusGeometry(0.28, 0.045, 8, 16),
+        this.sharedGeos.collar,
         this.mats.standard(0x1e222b, 0.4, 0.2),
       );
       collar.rotation.x = Math.PI / 2;
@@ -316,31 +337,24 @@ export class ChickenModel {
       this.accessoryGroup.add(collar);
     } else if (skin.accessory === 'cyber') {
       const visorMat = this.mats.standard(0x00e5ff, 0.15, 0.2, 0x00d9ff, 1.2);
-      const visor = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.15, 0.22), visorMat);
+      const visor = new THREE.Mesh(this.sharedGeos.visor, visorMat);
       visor.position.set(0, 0.07, 0.21);
       this.accessoryGroup.add(visor);
 
-      const stalk = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.022, 0.022, 0.26, 6),
-        this.mats.chromeMat,
-      );
+      const stalk = new THREE.Mesh(this.sharedGeos.stalk, this.mats.chromeMat);
       stalk.position.set(0, 0.14, -0.02);
-      const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 8), visorMat);
+      const bulb = new THREE.Mesh(this.sharedGeos.bulb, visorMat);
       bulb.position.set(0, 0.28, -0.02);
       this.combGroup.add(stalk, bulb);
     } else if (skin.accessory === 'ninja') {
       const bandMat = this.mats.standard(0xe63946, 0.55, 0.05);
-      const band = new THREE.Mesh(
-        new THREE.TorusGeometry(0.305, 0.055, 8, 20),
-        bandMat,
-      );
+      const band = new THREE.Mesh(this.sharedGeos.headband, bandMat);
       band.rotation.x = Math.PI / 2;
       band.position.set(0, 0.15, 0.01);
       this.accessoryGroup.add(band);
 
-      const ribbonGeo = new THREE.BoxGeometry(0.09, 0.03, 0.34);
       for (const side of [-1, 1]) {
-        const ribbon = new THREE.Mesh(ribbonGeo, bandMat);
+        const ribbon = new THREE.Mesh(this.sharedGeos.ribbon, bandMat);
         ribbon.position.set(side * 0.09, 0.14, -0.4);
         ribbon.rotation.y = side * 0.28;
         this.accessoryGroup.add(ribbon);
@@ -348,64 +362,57 @@ export class ChickenModel {
       }
     } else if (skin.accessory === 'disco') {
       const afroMat = this.mats.standard(0x2ec4b6, 0.52, 0.1);
-      const afro = new THREE.Mesh(new THREE.SphereGeometry(0.28, 14, 12), afroMat);
+      const afro = new THREE.Mesh(this.sharedGeos.afro, afroMat);
       afro.scale.set(1.18, 0.85, 1.15);
       afro.position.set(0, 0.08, -0.02);
-      afro.castShadow = true;
       this.combGroup.add(afro);
 
       const shadeMat = this.mats.standard(0x181c24, 0.15, 0.5);
       const rimMat = this.mats.standard(0xffbe0b, 0.25, 0.7);
       for (const side of [-1, 1]) {
-        const lens = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.05, 12), shadeMat);
+        const lens = new THREE.Mesh(this.sharedGeos.shadeLens, shadeMat);
         lens.rotation.x = Math.PI / 2;
         lens.position.set(side * 0.16, 0.07, 0.3);
-        const rim = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.018, 6, 14), rimMat);
+        const rim = new THREE.Mesh(this.sharedGeos.shadeRim, rimMat);
         rim.position.set(side * 0.16, 0.07, 0.32);
         this.accessoryGroup.add(lens, rim);
       }
     } else if (skin.accessory === 'astro') {
-      const helmetMat = new THREE.MeshStandardMaterial({
-        color: 0xe0f2fe,
-        roughness: 0.08,
-        metalness: 0.1,
-        transparent: true,
-        opacity: 0.38,
-        depthWrite: false,
-      });
-      const dome = new THREE.Mesh(new THREE.SphereGeometry(0.45, 18, 14), helmetMat);
+      const dome = new THREE.Mesh(
+        this.sharedGeos.helmetDome,
+        this.mats.astroHelmetMat,
+      );
       dome.position.set(0, 0.04, 0.04);
       this.accessoryGroup.add(dome);
 
       const neckRing = new THREE.Mesh(
-        new THREE.TorusGeometry(0.32, 0.05, 8, 18),
+        this.sharedGeos.neckRing,
         this.mats.standard(0xff6b35, 0.4, 0.2),
       );
       neckRing.rotation.x = Math.PI / 2;
       neckRing.position.set(0, -0.24, 0);
       this.accessoryGroup.add(neckRing);
 
-      // Mini jetpack on back
       const pack = new THREE.Mesh(
-        new THREE.BoxGeometry(0.42, 0.38, 0.2),
+        this.sharedGeos.jetpack,
         this.mats.standard(0xf1f5f9, 0.35, 0.25),
       );
-      pack.position.set(0, 0.66, -0.45);
+      pack.position.set(0, 0.76, -0.45);
       pack.castShadow = true;
       this.bodyGroup.add(pack);
     } else if (skin.accessory === 'royal') {
       const goldMat = this.mats.standard(0xffd166, 0.2, 0.78);
       const rubyMat = this.mats.standard(0xe63946, 0.15, 0.2, 0xe63946, 0.45);
-      const base = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.16, 0.13, 8), goldMat);
+      const base = new THREE.Mesh(this.sharedGeos.crownBase, goldMat);
       base.position.set(0, 0.06, 0.02);
       this.combGroup.add(base);
       for (let i = 0; i < 5; i++) {
         const a = (i / 5) * Math.PI * 2;
-        const prong = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.14, 6), goldMat);
+        const prong = new THREE.Mesh(this.sharedGeos.crownProng, goldMat);
         prong.position.set(Math.cos(a) * 0.15, 0.17, 0.02 + Math.sin(a) * 0.15);
         this.combGroup.add(prong);
       }
-      const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.055, 0), rubyMat);
+      const gem = new THREE.Mesh(this.sharedGeos.crownGem, rubyMat);
       gem.position.set(0, 0.08, 0.2);
       this.combGroup.add(gem);
     }
@@ -422,7 +429,20 @@ export class ChickenModel {
 
   public triggerLandingImpact(): void {
     this.landSquash = 1.0;
-    this.combVel -= 10.5;
+    this.combVel -= 11.5;
+  }
+
+  public triggerBump(): void {
+    this.bumpTimer = 0.18;
+    this.cluckOpenTimer = 0.2;
+    this.combVel -= 12.0;
+  }
+
+  public setHawkCarried(carried: boolean): void {
+    this.hawkCarried = carried;
+    if (carried) {
+      this.groundShadow.visible = false;
+    }
   }
 
   public triggerCrash(kind: CrashKind, hitVelX: number): void {
@@ -431,8 +451,13 @@ export class ChickenModel {
     if (kind === 'pancake') {
       this.dizzyGroup.visible = true;
     } else if (kind === 'tumble') {
+      this.groundShadow.visible = false;
       const dir = hitVelX >= 0 ? 1 : -1;
-      this.tumbleVel.set(dir * Math.max(9, Math.abs(hitVelX) * 0.9), 8.5, (Math.random() - 0.5) * 4);
+      this.tumbleVel.set(
+        dir * Math.max(9, Math.abs(hitVelX) * 0.9),
+        8.5,
+        (Math.random() - 0.5) * 4,
+      );
       this.tumbleSpin.set(11, 9 * dir, -14 * dir);
     }
   }
@@ -440,7 +465,9 @@ export class ChickenModel {
   public resetPose(): void {
     this.crashKind = null;
     this.crashTimer = 0;
+    this.hawkCarried = false;
     this.landSquash = 0;
+    this.bumpTimer = 0;
     this.combJiggle = 0;
     this.combVel = 0;
     this.cluckOpenTimer = 0;
@@ -452,6 +479,7 @@ export class ChickenModel {
     this.bodyGroup.position.set(0, 0, 0);
     this.bodyGroup.rotation.set(0, 0, 0);
     this.dizzyGroup.visible = false;
+    this.groundShadow.visible = true;
   }
 
   public setTrafficGlance(nearbyVehicleDeltaX: number | null): void {
@@ -460,6 +488,20 @@ export class ChickenModel {
       return;
     }
     this.lookTargetYaw = Math.max(-0.55, Math.min(0.55, -nearbyVehicleDeltaX * 0.14));
+  }
+
+  public syncGroundShadow(x: number, z: number, hopHeight: number, surfaceY: number): void {
+    if (this.hawkCarried || this.crashKind === 'tumble') {
+      this.groundShadow.visible = false;
+      return;
+    }
+    this.groundShadow.visible = true;
+    this.groundShadow.position.set(x, surfaceY + 0.014, z);
+    const scale =
+      this.crashKind === 'pancake'
+        ? 1.55
+        : Math.max(0.45, 1.0 - hopHeight * 0.36);
+    this.groundShadow.scale.setScalar(scale);
   }
 
   public update(
@@ -472,13 +514,14 @@ export class ChickenModel {
     this.elapsed += dt;
 
     // Power-up visual auras
-    this.shieldBubble.visible = powerUps.shield && !this.crashKind;
+    this.shieldBubble.visible = powerUps.shield && !this.crashKind && !this.hawkCarried;
     if (this.shieldBubble.visible) {
       const s = 1 + Math.sin(this.elapsed * 5.2) * 0.05;
       this.shieldBubble.scale.setScalar(s);
     }
 
-    this.magnetRing.visible = powerUps.magnetTimer > 0 && !this.crashKind;
+    this.magnetRing.visible =
+      powerUps.magnetTimer > 0 && !this.crashKind && !this.hawkCarried;
     if (this.magnetRing.visible) {
       this.magnetRing.rotation.z += dt * 4.5;
       const ms = 0.92 + Math.sin(this.elapsed * 8.0) * 0.14;
@@ -492,7 +535,19 @@ export class ChickenModel {
       this.squashGroup.visible = true;
     }
 
-    // Handle active crash animations
+    // Frantic panic-flail while carried in Hawk's talons
+    if (this.hawkCarried) {
+      const flail = Math.sin(this.elapsed * 32) * 1.15;
+      this.leftWing.rotation.z = 0.6 + flail;
+      this.rightWing.rotation.z = -(0.6 + flail);
+      this.leftLeg.rotation.x = Math.sin(this.elapsed * 26) * 0.7;
+      this.rightLeg.rotation.x = -Math.sin(this.elapsed * 26) * 0.7;
+      this.lowerBeak.rotation.x = 0.55;
+      this.squashGroup.rotation.z = Math.sin(this.elapsed * 16) * 0.25;
+      return;
+    }
+
+    // Active crash animations
     if (this.crashKind === 'pancake') {
       this.crashTimer += dt;
       const t = Math.min(1, this.crashTimer * 16);
@@ -506,8 +561,8 @@ export class ChickenModel {
       this.crashTimer += dt;
       this.tumbleVel.y -= 24 * dt;
       this.squashGroup.position.addScaledVector(this.tumbleVel, dt);
-      if (this.squashGroup.position.y < 0.18) {
-        this.squashGroup.position.y = 0.18;
+      if (this.squashGroup.position.y < 0.14) {
+        this.squashGroup.position.y = 0.14;
         this.tumbleVel.y = Math.abs(this.tumbleVel.y) * 0.42;
         this.tumbleVel.x *= 0.72;
         this.tumbleVel.z *= 0.72;
@@ -523,7 +578,7 @@ export class ChickenModel {
     let diff = this.targetYaw - this.facingYaw;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    this.facingYaw += diff * (1 - Math.exp(-22 * dt));
+    this.facingYaw += diff * (1 - Math.exp(-24 * dt));
     this.squashGroup.rotation.set(0, this.facingYaw, 0);
 
     // Secondary spring for comb jiggle
@@ -534,34 +589,39 @@ export class ChickenModel {
     this.combGroup.rotation.x = this.combJiggle * 0.25;
     this.wattleGroup.rotation.x = -this.combJiggle * 0.22;
 
-    // Decay landing impact squash
-    this.landSquash = Math.max(0, this.landSquash - dt * 7.5);
+    // Obstacle bump recoil lunge
+    if (this.bumpTimer > 0) {
+      this.bumpTimer = Math.max(0, this.bumpTimer - dt);
+      const bt = this.bumpTimer / 0.18;
+      this.bodyGroup.position.z = Math.sin(bt * Math.PI) * 0.24;
+    } else {
+      this.bodyGroup.position.z = 0;
+    }
 
-    // Compute squash-and-stretch scale
+    // Decay landing impact squash immediately from touchdown peak
+    this.landSquash = Math.max(0, this.landSquash - dt * 8.5);
+
     let sx = 1;
     let sy = 1;
     let sz = 1;
 
     if (isHopping) {
-      // Stretch vertically on launch & descent, slight hover plumpness at apex
       const arcVel = Math.cos(hopProgress * Math.PI);
       const stretch = Math.abs(arcVel) * 0.24;
       sy = 1 + stretch;
       sx = 1 - stretch * 0.45;
       sz = 1 - stretch * 0.45;
 
-      // Energetic double wing-flap mid-air!
-      const flap = Math.sin(hopProgress * Math.PI * 4) * 1.05;
+      // Single crisp readable wing-flap per hop arc (no 60fps strobe aliasing)
+      const flap = Math.sin(hopProgress * Math.PI * 2) * 0.98;
       this.leftWing.rotation.z = 0.55 + flap;
       this.rightWing.rotation.z = -(0.55 + flap);
 
-      // Feet tuck cleanly during flight
       this.leftLeg.rotation.x = -0.65;
       this.rightLeg.rotation.x = -0.5;
-      this.bodyGroup.rotation.x = arcVel * 0.24;
-      this.tailGroup.rotation.x = -0.35 + Math.sin(hopProgress * Math.PI * 3) * 0.25;
+      this.bodyGroup.rotation.x = arcVel * 0.22;
+      this.tailGroup.rotation.x = -0.35 + Math.sin(hopProgress * Math.PI * 2) * 0.22;
     } else if (crouchCharge > 0.01) {
-      // Hold-to-crouch anticipation squish + energetic quiver at full charge
       const quiver = crouchCharge > 0.85 ? Math.sin(this.elapsed * 55) * 0.03 : 0;
       sy = 1 - crouchCharge * 0.36;
       sx = 1 + crouchCharge * 0.24 + quiver;
@@ -573,12 +633,17 @@ export class ChickenModel {
       this.rightLeg.rotation.x = 0.15 * crouchCharge;
       this.bodyGroup.rotation.x = 0.12 * crouchCharge;
     } else {
-      // Landing rebound + lively idle breathing
+      // Immediate impact squash at landSquash = 1.0 with light elastic overshoot
       const breath = Math.sin(this.elapsed * 4.2) * 0.03;
-      const land = Math.sin(this.landSquash * Math.PI) * 0.22;
-      sy = 1 + breath - land;
-      sx = 1 - breath * 0.5 + land * 0.6;
-      sz = 1 - breath * 0.5 + land * 0.6;
+      const landDip = this.landSquash * this.landSquash * 0.26;
+      const rebound =
+        this.landSquash > 0 && this.landSquash < 0.45
+          ? Math.sin((this.landSquash / 0.45) * Math.PI) * 0.07
+          : 0;
+      const netY = breath - landDip + rebound;
+      sy = 1 + netY;
+      sx = 1 - netY * 0.58;
+      sz = 1 - netY * 0.58;
 
       this.leftWing.rotation.z = 0.1 + Math.sin(this.elapsed * 3.8) * 0.05;
       this.rightWing.rotation.z = -(0.1 + Math.sin(this.elapsed * 3.8) * 0.05);
@@ -587,7 +652,6 @@ export class ChickenModel {
       this.bodyGroup.rotation.x = 0;
       this.tailGroup.rotation.x = Math.sin(this.elapsed * 6.5) * 0.14;
 
-      // Occasional cute idle head peck
       this.peckTimer -= dt;
       if (this.peckTimer <= 0) {
         this.peckProgress += dt * 4.4;
@@ -600,14 +664,12 @@ export class ChickenModel {
 
     this.squashGroup.scale.set(sx, sy, sz);
 
-    // Head peck + curious traffic glance
     const peckPitch =
       this.peckProgress > 0 ? Math.sin(this.peckProgress * Math.PI) * 0.55 : 0;
     this.headGroup.rotation.x = peckPitch;
     this.headGroup.rotation.y +=
       (this.lookTargetYaw - this.headGroup.rotation.y) * (1 - Math.exp(-10 * dt));
 
-    // Articulated beak cluck
     if (this.cluckOpenTimer > 0) {
       this.cluckOpenTimer = Math.max(0, this.cluckOpenTimer - dt);
       this.lowerBeak.rotation.x = (this.cluckOpenTimer / 0.22) * 0.52;
@@ -615,7 +677,6 @@ export class ChickenModel {
       this.lowerBeak.rotation.x = 0;
     }
 
-    // Periodic eye blink
     this.blinkTimer -= dt;
     let eyeScaleY = 1;
     if (this.blinkTimer <= 0) {
@@ -628,10 +689,15 @@ export class ChickenModel {
     this.leftEye.scale.y = eyeScaleY;
     this.rightEye.scale.y = eyeScaleY;
 
-    // Flutter ninja headband tails in the breeze
     for (let i = 0; i < this.ninjaRibbons.length; i++) {
       this.ninjaRibbons[i].rotation.x =
         Math.sin(this.elapsed * 9 + i * 1.4) * (isHopping ? 0.35 : 0.14);
+    }
+  }
+
+  public dispose(): void {
+    for (const geo of Object.values(this.sharedGeos)) {
+      geo.dispose();
     }
   }
 

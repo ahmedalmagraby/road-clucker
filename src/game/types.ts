@@ -56,6 +56,7 @@ export interface VehicleState {
   id: number;
   archetype: VehicleArchetype;
   x: number;
+  prevX: number;
   length: number;
   width: number;
   speed: number;
@@ -64,6 +65,7 @@ export interface VehicleState {
   nearMissAwarded: boolean;
   honked: boolean;
   brakingTimer: number;
+  brakingDuration: number;
   wheelAngle: number;
   bobPhase: number;
 }
@@ -84,6 +86,7 @@ export interface RailState {
   active: boolean;
   direction: 1 | -1;
   trainX: number;
+  prevTrainX: number;
   bellAccumulator: number;
   nearMissAwarded: boolean;
 }

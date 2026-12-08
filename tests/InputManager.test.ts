@@ -23,25 +23,53 @@ describe('InputManager', () => {
     expect(InputManager.classifySwipe(-8, 52)).toBe('down');
   });
 
-  it('emits crouch on keydown and move on keyup', () => {
+  it('fires keyboard movement immediately on keydown (zero keyup lag) and crouches on Shift', () => {
     const el = document.createElement('div');
     const onMove = vi.fn();
     const onCrouchChange = vi.fn();
+    const onEscape = vi.fn();
     const mgr = new InputManager(el, {
       onMove,
       onCrouchChange,
+      onEscape,
       onPauseToggle: vi.fn(),
       onQuickRestart: vi.fn(),
       onAnyUserGesture: vi.fn(),
     });
 
-    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space' }));
-    expect(onCrouchChange).toHaveBeenCalledWith(true);
-    expect(onMove).not.toHaveBeenCalled();
-
-    window.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space' }));
-    expect(onCrouchChange).toHaveBeenCalledWith(false);
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ArrowUp' }));
+    expect(onMove).toHaveBeenCalledTimes(1);
     expect(onMove).toHaveBeenCalledWith('up');
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ShiftLeft' }));
+    expect(onCrouchChange).toHaveBeenCalledWith(true);
+
+    window.dispatchEvent(new KeyboardEvent('keyup', { code: 'ShiftLeft' }));
+    expect(onCrouchChange).toHaveBeenCalledWith(false);
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape' }));
+    expect(onEscape).toHaveBeenCalledTimes(1);
+
+    mgr.destroy();
+  });
+
+  it('routes Space to onQuickRestart when directional input is disabled (e.g. Game Over)', () => {
+    const el = document.createElement('div');
+    const onMove = vi.fn();
+    const onQuickRestart = vi.fn();
+    const mgr = new InputManager(el, {
+      onMove,
+      onCrouchChange: vi.fn(),
+      onEscape: vi.fn(),
+      onPauseToggle: vi.fn(),
+      onQuickRestart,
+      onAnyUserGesture: vi.fn(),
+    });
+
+    mgr.setEnabled(false);
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space' }));
+    expect(onMove).not.toHaveBeenCalled();
+    expect(onQuickRestart).toHaveBeenCalledTimes(1);
 
     mgr.destroy();
   });

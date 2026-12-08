@@ -1,6 +1,11 @@
 import type { GameEngine, HudSnapshot } from '../engine/GameEngine';
 import { SKINS } from '../game/skins';
-import type { Direction, QualityPreference, SaveData } from '../game/types';
+import type {
+  Direction,
+  QualityPreference,
+  SaveData,
+  SkinDefinition,
+} from '../game/types';
 
 function mustGet<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -8,9 +13,108 @@ function mustGet<T extends HTMLElement>(id: string): T {
   return el as T;
 }
 
+function hexCss(hex: number): string {
+  return `#${hex.toString(16).padStart(6, '0')}`;
+}
+
+/**
+ * Generates an expressive inline SVG portrait reflecting each skin's actual 3D
+ * silhouette and bespoke accessories (mohawk, cyber visor, ninja headband,
+ * disco afro/shades, astro bubble helmet, royal jeweled crown).
+ */
+function buildSkinPortraitSvg(skin: SkinDefinition): string {
+  const body = hexCss(skin.bodyColor);
+  const comb = hexCss(skin.combColor);
+  const beak = hexCss(skin.beakColor);
+
+  let topAccessory = '';
+  let faceOverlay = '';
+
+  switch (skin.accessory) {
+    case 'classic':
+      topAccessory = `
+        <path d="M23 16 C23 9, 30 9, 31 14 C33 8, 41 9, 40 16 C44 13, 47 18, 42 22 L22 22 Z" fill="${comb}"/>
+      `;
+      break;
+    case 'mohawk':
+      topAccessory = `
+        <polygon points="24,20 27,7 31,18" fill="${comb}"/>
+        <polygon points="29,18 33,5 37,18" fill="${comb}"/>
+        <polygon points="35,19 40,8 42,20" fill="${comb}"/>
+      `;
+      faceOverlay = `
+        <path d="M20 46 Q32 51 44 46" stroke="#1e222b" stroke-width="4" fill="none" stroke-linecap="round"/>
+        <circle cx="26" cy="48" r="1.4" fill="#e2e8f0"/>
+        <circle cx="32" cy="49" r="1.4" fill="#e2e8f0"/>
+        <circle cx="38" cy="48" r="1.4" fill="#e2e8f0"/>
+      `;
+      break;
+    case 'cyber':
+      topAccessory = `
+        <line x1="32" y1="18" x2="32" y2="8" stroke="#94a3b8" stroke-width="2.5"/>
+        <circle cx="32" cy="7" r="3.4" fill="#00e5ff"/>
+      `;
+      faceOverlay = `
+        <rect x="17" y="25" width="30" height="8.5" rx="4.2" fill="#00e5ff" stroke="#0284c7" stroke-width="1.5"/>
+        <line x1="21" y1="28.5" x2="43" y2="28.5" stroke="#ffffff" stroke-width="1.4" opacity="0.8"/>
+      `;
+      break;
+    case 'ninja':
+      topAccessory = `
+        <rect x="16" y="20" width="32" height="6" rx="3" fill="${comb}"/>
+        <path d="M46 22 L56 17 L55 23 L46 24 Z" fill="${comb}"/>
+        <path d="M46 24 L57 26 L54 31 L45 26 Z" fill="${comb}"/>
+      `;
+      break;
+    case 'disco':
+      topAccessory = `
+        <ellipse cx="32" cy="15" rx="15" ry="9" fill="#2ec4b6"/>
+      `;
+      faceOverlay = `
+        <circle cx="25" cy="29.5" r="5.2" fill="#181c24" stroke="#ffbe0b" stroke-width="2"/>
+        <circle cx="39" cy="29.5" r="5.2" fill="#181c24" stroke="#ffbe0b" stroke-width="2"/>
+        <line x1="30.2" y1="29.5" x2="33.8" y2="29.5" stroke="#ffbe0b" stroke-width="2"/>
+      `;
+      break;
+    case 'astro':
+      faceOverlay = `
+        <circle cx="32" cy="31" r="21" fill="rgba(186,230,253,0.34)" stroke="#7dd3fc" stroke-width="2.2"/>
+        <path d="M19 20 Q23 14 30 14" stroke="#ffffff" stroke-width="2.4" fill="none" stroke-linecap="round" opacity="0.85"/>
+        <path d="M18 46 Q32 52 46 46" stroke="#ff6b35" stroke-width="4" fill="none" stroke-linecap="round"/>
+      `;
+      break;
+    case 'royal':
+      topAccessory = `
+        <polygon points="20,21 22,10 28,16 32,7 36,16 42,10 44,21" fill="#ffd166" stroke="#d97706" stroke-width="1.4" stroke-linejoin="round"/>
+        <circle cx="32" cy="17" r="2.4" fill="#e63946"/>
+      `;
+      break;
+  }
+
+  const eyes =
+    skin.accessory === 'cyber' || skin.accessory === 'disco'
+      ? ''
+      : `
+        <circle cx="24.5" cy="29.5" r="3" fill="#161a22"/>
+        <circle cx="25.5" cy="28.4" r="1.05" fill="#ffffff"/>
+        <circle cx="39.5" cy="29.5" r="3" fill="#161a22"/>
+        <circle cx="40.5" cy="28.4" r="1.05" fill="#ffffff"/>
+      `;
+
+  return `
+    <svg class="skin-portrait-svg" viewBox="0 0 64 56" width="56" height="49" aria-hidden="true">
+      ${topAccessory}
+      <circle cx="32" cy="33" r="16" fill="${body}" stroke="rgba(20,29,46,0.12)" stroke-width="1.5"/>
+      ${eyes}
+      <polygon points="27,34 37,34 32,42" fill="${beak}"/>
+      ${faceOverlay}
+    </svg>
+  `;
+}
+
 /**
  * Lightweight zero-framework DOM HUD controller.
- * Diffs HUD numbers before touching DOM textContent to avoid layout churn during 60FPS play.
+ * Diffs HUD numbers and style attributes before touching DOM to avoid layout churn at 60FPS.
  */
 export class HudController {
   private engine: GameEngine | null = null;
@@ -64,97 +168,73 @@ export class HudController {
     document.querySelectorAll<HTMLButtonElement>('[data-quality]'),
   );
 
-  // Cached values for diff-checked updates
+  // Cached values for diff-checked zero-thrash updates
   private prevState = '';
+  private prevSettingsOpen = false;
   private prevScore = -1;
   private prevBest = -1;
   private prevCorn = -1;
   private prevZone = '';
   private prevPowerupHtml = '';
   private prevFpsText = '';
+  private prevDangerOpacity = '';
+  private prevSlowMo = false;
+  private prevComboMult = -1;
   private zoneBannerTimer = 0;
 
   public bind(engine: GameEngine): void {
     this.engine = engine;
 
-    mustGet('btn-play').addEventListener('click', (e) => {
-      (e.currentTarget as HTMLElement).blur();
-      this.engine?.startNewRun(true);
-    });
-
-    mustGet('btn-open-roster').addEventListener('click', () => {
-      this.engine?.openRoster();
-    });
-
-    mustGet('btn-gameover-roster').addEventListener('click', () => {
-      this.engine?.openRoster();
-    });
-
-    mustGet('btn-close-roster').addEventListener('click', () => {
-      this.engine?.closeRoster();
-    });
-
-    mustGet('btn-pause').addEventListener('click', (e) => {
-      (e.currentTarget as HTMLElement).blur();
-      this.engine?.togglePause();
-    });
-
-    mustGet('btn-resume').addEventListener('click', (e) => {
-      (e.currentTarget as HTMLElement).blur();
-      this.engine?.togglePause();
-    });
-
-    mustGet('btn-quit-title').addEventListener('click', () => {
-      this.engine?.resetWorldToTitle();
-    });
-
-    mustGet('btn-restart').addEventListener('click', (e) => {
-      (e.currentTarget as HTMLElement).blur();
-      this.engine?.startNewRun(false);
-    });
-
-    mustGet('btn-gameover-home').addEventListener('click', () => {
-      this.engine?.resetWorldToTitle();
-    });
-
-    this.btnMuteQuick.addEventListener('click', () => {
-      this.engine?.toggleQuickMute();
-    });
-
-    const openSettings = () => {
-      this.settingsOverlay.classList.remove('hidden');
+    const bindClick = (id: string, handler: () => void) => {
+      mustGet(id).addEventListener('click', (e) => {
+        (e.currentTarget as HTMLElement).blur();
+        handler();
+      });
     };
-    mustGet('btn-title-settings').addEventListener('click', openSettings);
-    mustGet('btn-pause-settings').addEventListener('click', openSettings);
-    mustGet('btn-close-settings').addEventListener('click', () => {
-      this.settingsOverlay.classList.add('hidden');
-    });
 
-    // Settings controls
+    bindClick('btn-play', () => this.engine?.startNewRun(true));
+    bindClick('btn-open-roster', () => this.engine?.openRoster());
+    bindClick('btn-gameover-roster', () => this.engine?.openRoster());
+    bindClick('btn-close-roster', () => this.engine?.closeRoster());
+    bindClick('btn-pause', () => this.engine?.togglePause());
+    bindClick('btn-resume', () => this.engine?.togglePause());
+    bindClick('btn-quit-title', () => this.engine?.resetWorldToTitle());
+    bindClick('btn-restart', () => this.engine?.startNewRun(false));
+    bindClick('btn-gameover-home', () => this.engine?.resetWorldToTitle());
+    bindClick('btn-mute-quick', () => this.engine?.toggleQuickMute());
+    bindClick('btn-title-settings', () => this.engine?.openSettings());
+    bindClick('btn-pause-settings', () => this.engine?.openSettings());
+    bindClick('btn-close-settings', () => this.engine?.closeSettings());
+
     this.toggleSfx.addEventListener('change', () => {
+      this.toggleSfx.blur();
       this.engine?.updateSettings({ sfx: this.toggleSfx.checked });
     });
     this.toggleMusic.addEventListener('change', () => {
+      this.toggleMusic.blur();
       this.engine?.updateSettings({ music: this.toggleMusic.checked });
     });
     this.toggleHaptics.addEventListener('change', () => {
+      this.toggleHaptics.blur();
       this.engine?.updateSettings({ haptics: this.toggleHaptics.checked });
     });
     this.toggleDpad.addEventListener('change', () => {
+      this.toggleDpad.blur();
       this.engine?.updateSettings({ dpad: this.toggleDpad.checked });
     });
     this.toggleFps.addEventListener('change', () => {
+      this.toggleFps.blur();
       this.engine?.updateSettings({ showFps: this.toggleFps.checked });
     });
 
     for (const btn of this.qualityButtons) {
       btn.addEventListener('click', () => {
+        btn.blur();
         const quality = btn.dataset.quality as QualityPreference | undefined;
         if (quality) this.engine?.updateSettings({ quality });
       });
     }
 
-    // D-Pad buttons
     const dpadBindings: Array<[string, Direction]> = [
       ['dpad-up', 'up'],
       ['dpad-down', 'down'],
@@ -197,7 +277,11 @@ export class HudController {
   }
 
   public update(snap: HudSnapshot): void {
-    // State overlay visibility transitions
+    if (snap.settingsOpen !== this.prevSettingsOpen) {
+      this.prevSettingsOpen = snap.settingsOpen;
+      this.settingsOverlay.classList.toggle('hidden', !snap.settingsOpen);
+    }
+
     if (snap.state !== this.prevState) {
       this.prevState = snap.state;
       const showHud =
@@ -222,12 +306,12 @@ export class HudController {
       }
     }
 
-    // D-pad visible during PLAYING when enabled in settings
     const showDpad =
-      snap.state === 'PLAYING' && Boolean(this.engine?.save.settings.dpad);
+      snap.state === 'PLAYING' &&
+      !snap.settingsOpen &&
+      Boolean(this.engine?.save.settings.dpad);
     this.dpadOverlay.classList.toggle('hidden', !showDpad);
 
-    // Numeric diff updates
     if (snap.score !== this.prevScore) {
       this.prevScore = snap.score;
       this.hudScore.textContent = String(snap.score);
@@ -245,15 +329,18 @@ export class HudController {
       this.hudZoneTag.textContent = snap.zoneShortLabel;
     }
 
-    // Near-Miss Combo Pill
     const showCombo = snap.comboMultiplier > 1 && snap.comboNormalized > 0;
     this.comboPill.classList.toggle('hidden', !showCombo);
     if (showCombo) {
-      this.comboMult.textContent = `×${snap.comboMultiplier}`;
-      this.comboBar.style.transform = `scaleX(${snap.comboNormalized.toFixed(3)})`;
+      if (snap.comboMultiplier !== this.prevComboMult) {
+        this.prevComboMult = snap.comboMultiplier;
+        this.comboMult.textContent = `×${snap.comboMultiplier}`;
+      }
+      this.comboBar.style.transform = `scaleX(${snap.comboNormalized.toFixed(2)})`;
+    } else {
+      this.prevComboMult = -1;
     }
 
-    // Active Power-Up pills
     let powerHtml = '';
     if (snap.powerUps.shield) {
       powerHtml += `<span class="powerup-pill powerup-pill--shield">🛡️ SHIELD</span>`;
@@ -269,12 +356,18 @@ export class HudController {
       this.powerupStack.innerHTML = powerHtml;
     }
 
-    // Subtle visual vignettes
-    this.slowmoVignette.classList.toggle('active', snap.slowMoActive);
-    this.dangerVignette.style.opacity =
-      snap.dangerIntensity > 0.02 ? (snap.dangerIntensity * 0.9).toFixed(2) : '0';
+    if (snap.slowMoActive !== this.prevSlowMo) {
+      this.prevSlowMo = snap.slowMoActive;
+      this.slowmoVignette.classList.toggle('active', snap.slowMoActive);
+    }
 
-    // FPS counter
+    const dangerOp =
+      snap.dangerIntensity > 0.02 ? (snap.dangerIntensity * 0.9).toFixed(2) : '0';
+    if (dangerOp !== this.prevDangerOpacity) {
+      this.prevDangerOpacity = dangerOp;
+      this.dangerVignette.style.opacity = dangerOp;
+    }
+
     if (this.engine?.save.settings.showFps) {
       const fpsText = `${snap.fps} FPS · ${snap.qualityTier}`;
       if (fpsText !== this.prevFpsText) {
@@ -320,10 +413,6 @@ export class HudController {
       const card = document.createElement('article');
       card.className = `skin-card${equipped ? ' skin-card--equipped' : ''}`;
 
-      const bodyCss = `#${skin.bodyColor.toString(16).padStart(6, '0')}`;
-      const combCss = `#${skin.combColor.toString(16).padStart(6, '0')}`;
-      const beakCss = `#${skin.beakColor.toString(16).padStart(6, '0')}`;
-
       const btnClass = equipped
         ? 'skin-card__btn--active'
         : unlocked
@@ -341,11 +430,7 @@ export class HudController {
       card.innerHTML = `
         <div>
           <div class="skin-card__swatch" style="background: ${skin.previewGradient}">
-            <div class="skin-card__avatar" style="background: ${bodyCss}">
-              <span class="skin-card__comb" style="background: ${combCss}"></span>
-              <span class="skin-card__eyes"><i></i><i></i></span>
-              <span class="skin-card__beak" style="border-top-color: ${beakCss}"></span>
-            </div>
+            ${buildSkinPortraitSvg(skin)}
           </div>
           <h3 class="skin-card__name">${skin.name}</h3>
           <p class="skin-card__tagline">${skin.tagline}</p>
@@ -360,6 +445,7 @@ export class HudController {
 
       const actionBtn = card.querySelector('button');
       actionBtn?.addEventListener('click', () => {
+        actionBtn.blur();
         this.engine?.selectOrUnlockSkin(skin.id);
       });
 

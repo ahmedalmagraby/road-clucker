@@ -45,6 +45,10 @@ export class ScoreSystem {
     return false;
   }
 
+  /**
+   * Awards balanced Close Call bonuses (+1 to +4 based on streak) so skill
+   * dodges feel rewarding without wildly inflating score past actual progress.
+   */
   public registerNearMiss(count = 1): { multiplier: number; bonusAwarded: number } {
     let totalBonus = 0;
     for (let i = 0; i < count; i++) {
@@ -57,7 +61,7 @@ export class ScoreSystem {
       if (this.comboMultiplier > this.runBestCombo) {
         this.runBestCombo = this.comboMultiplier;
       }
-      const award = this.comboMultiplier * 2;
+      const award = Math.min(4, Math.ceil(this.comboMultiplier * 0.5));
       this.bonusPoints += award;
       totalBonus += award;
     }

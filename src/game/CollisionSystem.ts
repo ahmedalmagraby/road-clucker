@@ -18,16 +18,20 @@ import type {
 export interface PlayerSnapshot {
   x: number;
   z: number;
+  prevX?: number;
+  prevZ?: number;
   row: number;
   col: number;
   isHopping: boolean;
   hopProgress: number;
+  hopStartRow?: number;
 }
 
 export interface CollisionOutcome {
   hit: boolean;
   crashKind: CrashKind | null;
   hitVehicle: VehicleState | null;
+  hitRow: number;
   hitVelocityX: number;
   shieldConsumed: boolean;
   nearMissCount: number;
@@ -38,8 +42,27 @@ export interface CollisionOutcome {
 }
 
 /**
- * Evaluates vehicle/train impacts, near-miss envelopes, shield saves,
- * proximity honks, and corn/power-up pickups against active lanes.
+ * 1D swept interval overlap test between a moving point and a moving half-extent
+ * interval over t ∈ [0, 1]. Prevents fast cars/trams from tunneling through
+ * the chicken between 60Hz ticks.
+ */
+function sweptIntervalOverlap(
+  p0: number,
+  p1: number,
+  c0: number,
+  c1: number,
+  combinedHalfExtent: number,
+): boolean {
+  const rel0 = p0 - c0;
+  const rel1 = p1 - c1;
+  const minRel = Math.min(rel0, rel1);
+  const maxRel = Math.max(rel0, rel1);
+  return maxRel >= -combinedHalfExtent && minRel <= combinedHalfExtent;
+}
+
+/**
+ * Evaluates swept vehicle/train impacts, fair skill-based near-misses,
+ * shield saves, proximity honks, and corn/power-up pickups against active lanes.
  */
 export function evaluateCollisions(
   player: PlayerSnapshot,
@@ -51,6 +74,7 @@ export function evaluateCollisions(
     hit: false,
     crashKind: null,
     hitVehicle: null,
+    hitRow: player.row,
     hitVelocityX: 0,
     shieldConsumed: false,
     nearMissCount: 0,
@@ -60,9 +84,10 @@ export function evaluateCollisions(
     honkVehicles: [],
   };
 
+  const prevX = player.prevX ?? player.x;
+  const prevZ = player.prevZ ?? player.z;
   const canBeHit = powerUps.invulnTimer <= 0;
 
-  // Check current row plus adjacent rows (for mid-hop overlap & magnet pull)
   const minRow = player.row - 3;
   const maxRow = player.row + 3;
 
@@ -72,6 +97,8 @@ export function evaluateCollisions(
 
     const laneZ = -lane.row * TILE_SIZE;
     const dz = Math.abs(player.z - laneZ);
+    const prevDz = Math.abs(prevZ - laneZ);
+    const minDz = Math.min(dz, prevDz);
 
     // 1. Collectibles & Magnet Attraction
     for (const item of lane.collectibles) {
@@ -81,17 +108,21 @@ export function evaluateCollisions(
       const distZ = player.z - item.z;
       const distSq = dx * dx + distZ * distZ;
 
-      if (item.kind === 'corn' && powerUps.magnetTimer > 0 && distSq < MAGNET_RADIUS * MAGNET_RADIUS) {
+      if (
+        item.kind === 'corn' &&
+        powerUps.magnetTimer > 0 &&
+        distSq < MAGNET_RADIUS * MAGNET_RADIUS
+      ) {
         item.magnetized = true;
         const dist = Math.max(0.001, Math.sqrt(distSq));
-        const pullSpeed = 16.0;
+        const pullSpeed = 16.5;
         item.x += (dx / dist) * pullSpeed * dt;
         item.z += (distZ / dist) * pullSpeed * dt;
       }
 
       const pdx = player.x - item.x;
       const pdz = player.z - item.z;
-      if (pdx * pdx + pdz * pdz <= 0.92 * 0.92) {
+      if (pdx * pdx + pdz * pdz <= 0.94 * 0.94) {
         item.collected = true;
         if (item.kind === 'corn') {
           outcome.collectedCorn.push(item);
@@ -105,11 +136,12 @@ export function evaluateCollisions(
       }
     }
 
-    // 2. Road Vehicle Collision & Near-Misses
-    if (lane.type === 'road' && dz < 1.1) {
+    // 2. Road Vehicle Swept Collision & Fair Near-Misses
+    if (lane.type === 'road' && minDz < 1.35) {
       for (const v of lane.vehicles) {
         const halfLen = v.length * 0.5;
         const halfW = v.width * 0.5;
+        const vPrevX = Math.abs(v.x - v.prevX) < 10 ? v.prevX : v.x;
 
         // Proximity honk when vehicle rapidly approaches chicken in same lane
         const signedAhead = (player.x - v.x) * v.direction;
@@ -123,8 +155,21 @@ export function evaluateCollisions(
           outcome.honkVehicles.push(v);
         }
 
-        const overlapX = Math.abs(player.x - v.x) < halfLen + CHICKEN_HALF_WIDTH;
-        const overlapZ = dz < halfW * 0.65 + CHICKEN_HALF_DEPTH;
+        const hitHalfZ = halfW * 0.62 + CHICKEN_HALF_DEPTH; // <= 0.916 (< 1.0 tile half!)
+        const overlapZ = sweptIntervalOverlap(
+          prevZ,
+          player.z,
+          laneZ,
+          laneZ,
+          hitHalfZ,
+        );
+        const overlapX = sweptIntervalOverlap(
+          prevX,
+          player.x,
+          vPrevX,
+          v.x,
+          halfLen + CHICKEN_HALF_WIDTH,
+        );
 
         if (overlapX && overlapZ) {
           if (!canBeHit) continue;
@@ -132,59 +177,108 @@ export function evaluateCollisions(
           if (powerUps.shield) {
             outcome.shieldConsumed = true;
             outcome.hitVehicle = v;
+            outcome.hitRow = lane.row;
             outcome.hitVelocityX = v.direction * v.speed;
-            v.brakingTimer = 0.6;
+            v.brakingTimer = 0.65;
+            v.brakingDuration = 0.65;
             return outcome;
           }
 
-          // Classify Direct Bumper Hit vs. Side Clip
-          const frontEdge = v.x + v.direction * halfLen;
-          const distToFront = Math.abs(player.x - frontEdge);
-          const isDirectRunOver = distToFront < halfLen * 0.65 && dz < halfW * 0.52;
+          // Accurate Pancake vs. Tumble classification:
+          // Direct run-over when struck squarely inside the lane band by the vehicle's front/body;
+          // Side clip / tumble when clipped at the outer corner or hopping laterally into flank.
+          const struckFrontHalf = signedAhead > -halfLen * 0.2;
+          const isDirectRunOver = dz < halfW * 0.54 && struckFrontHalf;
 
           outcome.hit = true;
           outcome.crashKind = isDirectRunOver ? 'pancake' : 'tumble';
           outcome.hitVehicle = v;
+          outcome.hitRow = lane.row;
           outcome.hitVelocityX = v.direction * v.speed;
           v.brakingTimer = 0.85;
+          v.brakingDuration = 0.85;
           return outcome;
         }
 
-        // Near-Miss check: chicken barely dodged past bumper or escaped lane
-        const inNearMissX =
-          Math.abs(player.x - v.x) < halfLen + CHICKEN_HALF_WIDTH + NEAR_MISS_MARGIN_X;
-        const inNearMissZ = dz < halfW + CHICKEN_HALF_DEPTH + 0.35;
-        if (!v.nearMissAwarded && inNearMissX && inNearMissZ && v.speed > 0.5) {
-          v.nearMissAwarded = true;
-          outcome.nearMissCount++;
-          outcome.nearMissPosition = { x: player.x, z: player.z };
+        // Fair Skill-Based Near-Miss:
+        // NEVER triggers for an approaching car heading straight into the chicken's lane!
+        // Triggers ONLY when:
+        //  (A) The vehicle's rear bumper has safely cleared past the chicken in the same lane, OR
+        //  (B) The chicken just hopped off this car's lane right in front of its nose!
+        if (!v.nearMissAwarded && v.speed > 0.5) {
+          const clearedBehind =
+            dz < hitHalfZ + 0.15 &&
+            signedAhead < -(halfLen + CHICKEN_HALF_WIDTH * 0.6) &&
+            signedAhead > -(halfLen + CHICKEN_HALF_WIDTH + NEAR_MISS_MARGIN_X);
+
+          const escapedInFront =
+            player.isHopping &&
+            player.hopStartRow === lane.row &&
+            dz >= hitHalfZ &&
+            dz < 1.32 &&
+            signedAhead > -halfLen * 0.4 &&
+            signedAhead < halfLen + CHICKEN_HALF_WIDTH + NEAR_MISS_MARGIN_X;
+
+          if (clearedBehind || escapedInFront) {
+            v.nearMissAwarded = true;
+            outcome.nearMissCount++;
+            outcome.nearMissPosition = { x: player.x, z: player.z };
+          }
         }
       }
     }
 
-    // 3. Express Light-Rail Tram Collision & Near-Miss
-    if (lane.type === 'rail' && lane.rail && lane.rail.active && dz < 1.15) {
+    // 3. Express Light-Rail Tram Swept Collision & Near-Miss
+    if (lane.type === 'rail' && lane.rail && lane.rail.active && minDz < 1.35) {
+      const rState = lane.rail;
       const halfLen = RAIL_TRAIN_LENGTH * 0.5;
-      const overlapX = Math.abs(player.x - lane.rail.trainX) < halfLen + CHICKEN_HALF_WIDTH;
-      const overlapZ = dz < 0.72 + CHICKEN_HALF_DEPTH;
+      // Strictly < TILE_SIZE * 0.5 (1.0) so adjacent safe sidewalks are NEVER clipped!
+      const tramHitHalfZ = 0.48 + CHICKEN_HALF_DEPTH; // 0.90
+      const tPrevX =
+        Math.abs(rState.trainX - rState.prevTrainX) < 12
+          ? rState.prevTrainX
+          : rState.trainX;
+
+      const overlapZ = sweptIntervalOverlap(
+        prevZ,
+        player.z,
+        laneZ,
+        laneZ,
+        tramHitHalfZ,
+      );
+      const overlapX = sweptIntervalOverlap(
+        prevX,
+        player.x,
+        tPrevX,
+        rState.trainX,
+        halfLen + CHICKEN_HALF_WIDTH,
+      );
 
       if (overlapX && overlapZ) {
         if (!canBeHit) continue;
         if (powerUps.shield) {
           outcome.shieldConsumed = true;
-          outcome.hitVelocityX = lane.rail.direction * 22;
+          outcome.hitRow = lane.row;
+          outcome.hitVelocityX = rState.direction * 22;
           return outcome;
         }
         outcome.hit = true;
         outcome.crashKind = 'tumble';
-        outcome.hitVelocityX = lane.rail.direction * 26;
+        outcome.hitRow = lane.row;
+        outcome.hitVelocityX = rState.direction * 26;
         return outcome;
       }
 
-      const inNearMissX =
-        Math.abs(player.x - lane.rail.trainX) < halfLen + CHICKEN_HALF_WIDTH + 2.4;
-      if (!lane.rail.nearMissAwarded && inNearMissX && dz < 1.35) {
-        lane.rail.nearMissAwarded = true;
+      const signedAhead = (player.x - rState.trainX) * rState.direction;
+      const escapedTrain =
+        player.isHopping &&
+        player.hopStartRow === lane.row &&
+        dz >= tramHitHalfZ &&
+        dz < 1.35 &&
+        Math.abs(signedAhead) < halfLen + 2.6;
+
+      if (!rState.nearMissAwarded && escapedTrain) {
+        rState.nearMissAwarded = true;
         outcome.nearMissCount++;
         outcome.nearMissPosition = { x: player.x, z: player.z };
       }

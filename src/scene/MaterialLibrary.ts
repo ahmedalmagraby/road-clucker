@@ -15,8 +15,8 @@ function createCanvasTexture(
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
+  tex.wrapS = repeatX > 1 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  tex.wrapT = repeatY > 1 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
   tex.repeat.set(repeatX, repeatY);
   tex.anisotropy = 4;
   return tex;
@@ -24,12 +24,13 @@ function createCanvasTexture(
 
 /**
  * Centralized shared material & procedural texture registry.
- * Minimizes GPU state changes and enables instant dusk-factor updates
- * across all headlights, streetlamps, and glowing windows in O(1) time.
+ * Eliminates per-row shader/texture duplication and updates all dusk-reactive
+ * headlights, streetlamps, glowing windows, and emergency flashers in O(1) time.
  */
 export class MaterialLibrary {
   private standardCache = new Map<string, THREE.MeshStandardMaterial>();
   private basicCache = new Map<string, THREE.MeshBasicMaterial>();
+  private textures: THREE.Texture[] = [];
 
   // Shared dusk-responsive emissive materials
   public readonly headlightLensMat: THREE.MeshStandardMaterial;
@@ -45,12 +46,20 @@ export class MaterialLibrary {
   public readonly amberBeaconMat: THREE.MeshStandardMaterial;
   public readonly neonSignMats: THREE.MeshStandardMaterial[];
 
-  // Shared road / sidewalk / prop textured materials
+  // Shared contact shadows & special character materials
+  public readonly contactShadowMat: THREE.MeshBasicMaterial;
+  public readonly vehicleAoMat: THREE.MeshBasicMaterial;
+  public readonly astroHelmetMat: THREE.MeshStandardMaterial;
+  public readonly shieldBubbleMat: THREE.MeshStandardMaterial;
+  public readonly magnetRingMat: THREE.MeshBasicMaterial;
+
+  // Shared batched road / sidewalk / rail textured materials (1 draw call per strip!)
   public readonly sidewalkTileMat: THREE.MeshStandardMaterial;
   public readonly boomStripeMat: THREE.MeshStandardMaterial;
-  public readonly crosswalkStripeMat: THREE.MeshStandardMaterial;
-  public readonly roadDashMat: THREE.MeshStandardMaterial;
-  public readonly highwayYellowMat: THREE.MeshStandardMaterial;
+  public readonly crosswalkStripMat: THREE.MeshBasicMaterial;
+  public readonly roadDashStripMat: THREE.MeshBasicMaterial;
+  public readonly highwayYellowStripMat: THREE.MeshBasicMaterial;
+  public readonly railSleepersStripMat: THREE.MeshStandardMaterial;
   public readonly taxiStripeMat: THREE.MeshStandardMaterial;
   public readonly glassMat: THREE.MeshStandardMaterial;
   public readonly tireMat: THREE.MeshStandardMaterial;
@@ -67,8 +76,26 @@ export class MaterialLibrary {
       roughness: 0.2,
     });
 
+    // Soft conical gradient texture for natural twilight headlight beams
+    const beamTex = this.trackTex(
+      createCanvasTexture(128, 64, (ctx, w, h) => {
+        const grad = ctx.createLinearGradient(0, 0, w, 0);
+        grad.addColorStop(0.0, 'rgba(255, 244, 194, 0.92)');
+        grad.addColorStop(0.45, 'rgba(255, 240, 178, 0.38)');
+        grad.addColorStop(1.0, 'rgba(255, 240, 178, 0.0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(0, h * 0.24);
+        ctx.lineTo(w, 0);
+        ctx.lineTo(w, h);
+        ctx.lineTo(0, h * 0.76);
+        ctx.closePath();
+        ctx.fill();
+      }),
+    );
+
     this.headlightBeamMat = new THREE.MeshBasicMaterial({
-      color: 0xfff0b3,
+      map: beamTex,
       transparent: true,
       opacity: 0.04,
       blending: THREE.AdditiveBlending,
@@ -97,12 +124,84 @@ export class MaterialLibrary {
       roughness: 0.2,
     });
 
+    const poolTex = this.trackTex(
+      createCanvasTexture(128, 128, (ctx, w, h) => {
+        const g = ctx.createRadialGradient(w / 2, h / 2, 4, w / 2, h / 2, w / 2);
+        g.addColorStop(0.0, 'rgba(255, 224, 130, 0.9)');
+        g.addColorStop(0.48, 'rgba(255, 214, 112, 0.35)');
+        g.addColorStop(1.0, 'rgba(255, 214, 112, 0.0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+      }),
+    );
+
     this.streetlampPoolMat = new THREE.MeshBasicMaterial({
-      color: 0xffd97d,
+      map: poolTex,
       transparent: true,
       opacity: 0.0,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
+    });
+
+    // Soft radial contact shadow for chicken
+    const contactTex = this.trackTex(
+      createCanvasTexture(64, 64, (ctx, w, h) => {
+        const g = ctx.createRadialGradient(w / 2, h / 2, 4, w / 2, h / 2, w / 2);
+        g.addColorStop(0.0, 'rgba(15, 23, 42, 0.56)');
+        g.addColorStop(0.55, 'rgba(15, 23, 42, 0.28)');
+        g.addColorStop(1.0, 'rgba(15, 23, 42, 0.0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+      }),
+    );
+
+    this.contactShadowMat = new THREE.MeshBasicMaterial({
+      map: contactTex,
+      transparent: true,
+      depthWrite: false,
+    });
+
+    // Soft rectangular ambient-occlusion shadow under vehicle chassis
+    const carAoTex = this.trackTex(
+      createCanvasTexture(64, 64, (ctx, w, h) => {
+        const g = ctx.createRadialGradient(w / 2, h / 2, 6, w / 2, h / 2, w * 0.52);
+        g.addColorStop(0.0, 'rgba(12, 18, 30, 0.62)');
+        g.addColorStop(0.72, 'rgba(12, 18, 30, 0.34)');
+        g.addColorStop(1.0, 'rgba(12, 18, 30, 0.0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+      }),
+    );
+
+    this.vehicleAoMat = new THREE.MeshBasicMaterial({
+      map: carAoTex,
+      transparent: true,
+      depthWrite: false,
+    });
+
+    this.astroHelmetMat = new THREE.MeshStandardMaterial({
+      color: 0xe0f2fe,
+      roughness: 0.08,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.36,
+      depthWrite: false,
+    });
+
+    this.shieldBubbleMat = new THREE.MeshStandardMaterial({
+      color: 0xffd166,
+      emissive: 0xffb703,
+      emissiveIntensity: 0.45,
+      transparent: true,
+      opacity: 0.28,
+      roughness: 0.15,
+      depthWrite: false,
+    });
+
+    this.magnetRingMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.72,
     });
 
     this.windowDuskMat = new THREE.MeshStandardMaterial({
@@ -151,88 +250,157 @@ export class MaterialLibrary {
         }),
     );
 
-    const sidewalkTex = createCanvasTexture(
-      128,
-      128,
-      (ctx, w, h) => {
-        ctx.fillStyle = '#d3dae3';
-        ctx.fillRect(0, 0, w, h);
-        ctx.strokeStyle = '#b8c2cf';
-        ctx.lineWidth = 4;
-        ctx.strokeRect(2, 2, w - 4, h - 4);
-        ctx.beginPath();
-        ctx.moveTo(w / 2, 0);
-        ctx.lineTo(w / 2, h);
-        ctx.stroke();
-      },
-      24,
-      1,
+    const sidewalkTex = this.trackTex(
+      createCanvasTexture(
+        128,
+        128,
+        (ctx, w, h) => {
+          ctx.fillStyle = '#d3dae3';
+          ctx.fillRect(0, 0, w, h);
+          ctx.strokeStyle = '#b7c1ce';
+          ctx.lineWidth = 4;
+          ctx.strokeRect(2, 2, w - 4, h - 4);
+          ctx.beginPath();
+          ctx.moveTo(w / 2, 0);
+          ctx.lineTo(w / 2, h);
+          ctx.stroke();
+        },
+        24,
+        1,
+      ),
     );
-
     this.sidewalkTileMat = new THREE.MeshStandardMaterial({
       map: sidewalkTex,
       roughness: 0.88,
       metalness: 0.02,
     });
 
-    const boomTex = createCanvasTexture(
-      128,
-      32,
-      (ctx, w, h) => {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, w, h);
-        ctx.fillStyle = '#e63946';
-        for (let x = -h; x < w + h; x += 32) {
-          ctx.beginPath();
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x + 16, 0);
-          ctx.lineTo(x + 32, h);
-          ctx.lineTo(x + 16, h);
-          ctx.closePath();
-          ctx.fill();
-        }
-      },
-      3,
-      1,
+    const boomTex = this.trackTex(
+      createCanvasTexture(
+        128,
+        32,
+        (ctx, w, h) => {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+          ctx.fillStyle = '#e63946';
+          for (let x = -h; x < w + h; x += 32) {
+            ctx.beginPath();
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x + 16, 0);
+            ctx.lineTo(x + 32, h);
+            ctx.lineTo(x + 16, h);
+            ctx.closePath();
+            ctx.fill();
+          }
+        },
+        3,
+        1,
+      ),
     );
     this.boomStripeMat = new THREE.MeshStandardMaterial({
       map: boomTex,
       roughness: 0.45,
     });
 
-    this.crosswalkStripeMat = new THREE.MeshStandardMaterial({
-      color: 0xf8fafc,
-      roughness: 0.72,
+    // Single-quad crosswalk zebra texture (replaces 7 individual meshes!)
+    const zebraTex = this.trackTex(
+      createCanvasTexture(
+        128,
+        64,
+        (ctx, w, h) => {
+          ctx.clearRect(0, 0, w, h);
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillRect(w * 0.33, 2, w * 0.34, h - 4);
+        },
+        8,
+        1,
+      ),
+    );
+    this.crosswalkStripMat = new THREE.MeshBasicMaterial({
+      map: zebraTex,
+      transparent: true,
+      depthWrite: false,
     });
 
-    this.roadDashMat = new THREE.MeshStandardMaterial({
-      color: 0xe2e8f0,
-      roughness: 0.78,
+    // Single-quad dashed road lane line texture (replaces 14 individual meshes!)
+    const dashTex = this.trackTex(
+      createCanvasTexture(
+        128,
+        16,
+        (ctx, w, h) => {
+          ctx.clearRect(0, 0, w, h);
+          ctx.fillStyle = '#e2e8f0';
+          ctx.fillRect(10, 2, w * 0.42, h - 4);
+        },
+        16,
+        1,
+      ),
+    );
+    this.roadDashStripMat = new THREE.MeshBasicMaterial({
+      map: dashTex,
+      transparent: true,
+      depthWrite: false,
     });
 
-    this.highwayYellowMat = new THREE.MeshStandardMaterial({
-      color: 0xffc300,
-      roughness: 0.65,
+    // Double-yellow highway center line texture
+    const highwayTex = this.trackTex(
+      createCanvasTexture(64, 32, (ctx, w, h) => {
+        ctx.clearRect(0, 0, w, h);
+        ctx.fillStyle = '#ffc300';
+        ctx.fillRect(0, 4, w, 8);
+        ctx.fillRect(0, h - 12, w, 8);
+      }),
+    );
+    this.highwayYellowStripMat = new THREE.MeshBasicMaterial({
+      map: highwayTex,
+      transparent: true,
+      depthWrite: false,
     });
 
-    const taxiTex = createCanvasTexture(
-      64,
-      16,
-      (ctx, w, h) => {
-        ctx.fillStyle = '#ffbe0b';
-        ctx.fillRect(0, 0, w, h);
-        ctx.fillStyle = '#1e2430';
-        const sq = 8;
-        for (let y = 0; y < h; y += sq) {
-          for (let x = 0; x < w; x += sq) {
-            if (((x + y) / sq) % 2 === 0) {
-              ctx.fillRect(x, y, sq, sq);
+    // Single-quad wooden railway sleeper strip (replaces 50 individual sleeper meshes!)
+    const tieTex = this.trackTex(
+      createCanvasTexture(
+        64,
+        64,
+        (ctx, w, h) => {
+          ctx.clearRect(0, 0, w, h);
+          ctx.fillStyle = '#6b4c3b';
+          ctx.fillRect(16, 4, 24, h - 8);
+          ctx.fillStyle = '#573d2f';
+          ctx.fillRect(16, h - 10, 24, 6);
+        },
+        48,
+        1,
+      ),
+    );
+    this.railSleepersStripMat = new THREE.MeshStandardMaterial({
+      map: tieTex,
+      transparent: true,
+      alphaTest: 0.3,
+      roughness: 0.9,
+      metalness: 0.02,
+    });
+
+    const taxiTex = this.trackTex(
+      createCanvasTexture(
+        64,
+        16,
+        (ctx, w, h) => {
+          ctx.fillStyle = '#ffbe0b';
+          ctx.fillRect(0, 0, w, h);
+          ctx.fillStyle = '#1e2430';
+          const sq = 8;
+          for (let y = 0; y < h; y += sq) {
+            for (let x = 0; x < w; x += sq) {
+              if (((x + y) / sq) % 2 === 0) {
+                ctx.fillRect(x, y, sq, sq);
+              }
             }
           }
-        }
-      },
-      4,
-      1,
+        },
+        4,
+        1,
+      ),
     );
     this.taxiStripeMat = new THREE.MeshStandardMaterial({
       map: taxiTex,
@@ -240,7 +408,7 @@ export class MaterialLibrary {
     });
 
     this.glassMat = new THREE.MeshStandardMaterial({
-      color: 0x2c3e50,
+      color: 0x263547,
       roughness: 0.14,
       metalness: 0.35,
     });
@@ -300,19 +468,18 @@ export class MaterialLibrary {
     return mat;
   }
 
-  /**
-   * Updates shared emissive lights & beacons each frame based on current dusk factor.
-   */
   public updateTimeEffects(dt: number, duskFactor: number): void {
     this.emergencyPhase += dt * 11.0;
 
-    // Headlights & streetlamps smoothly brighten as evening sets in
     this.headlightLensMat.emissiveIntensity = 0.35 + duskFactor * 1.9;
-    this.headlightBeamMat.opacity = duskFactor > 0.1 ? (duskFactor - 0.1) * 0.28 : 0.0;
+    this.headlightBeamMat.opacity =
+      duskFactor > 0.1 ? (duskFactor - 0.1) * 0.42 : 0.0;
     this.taillightMat.emissiveIntensity = 0.45 + duskFactor * 1.1;
     this.streetlampBulbMat.emissiveIntensity = 0.15 + duskFactor * 2.2;
-    this.streetlampPoolMat.opacity = duskFactor > 0.18 ? (duskFactor - 0.18) * 0.32 : 0.0;
-    this.windowDuskMat.emissiveIntensity = duskFactor > 0.2 ? (duskFactor - 0.2) * 1.4 : 0.0;
+    this.streetlampPoolMat.opacity =
+      duskFactor > 0.18 ? (duskFactor - 0.18) * 0.42 : 0.0;
+    this.windowDuskMat.emissiveIntensity =
+      duskFactor > 0.2 ? (duskFactor - 0.2) * 1.4 : 0.0;
     this.taxiSignMat.emissiveIntensity = 0.4 + duskFactor * 1.4;
 
     const neonIntensity = 0.25 + duskFactor * 1.85;
@@ -320,11 +487,49 @@ export class MaterialLibrary {
       mat.emissiveIntensity = neonIntensity;
     }
 
-    // Alternating police / ambulance strobe & construction beacon pulse
     const strobe = Math.sin(this.emergencyPhase) > 0;
     this.policeRedMat.emissiveIntensity = strobe ? 2.4 : 0.15;
     this.policeBlueMat.emissiveIntensity = strobe ? 0.15 : 2.4;
     this.amberBeaconMat.emissiveIntensity =
       0.4 + (0.5 + 0.5 * Math.sin(this.emergencyPhase * 0.55)) * 1.6;
+  }
+
+  public dispose(): void {
+    for (const t of this.textures) t.dispose();
+    for (const m of this.standardCache.values()) m.dispose();
+    for (const m of this.basicCache.values()) m.dispose();
+    this.headlightLensMat.dispose();
+    this.headlightBeamMat.dispose();
+    this.taillightMat.dispose();
+    this.brakeLightMat.dispose();
+    this.streetlampBulbMat.dispose();
+    this.streetlampPoolMat.dispose();
+    this.contactShadowMat.dispose();
+    this.vehicleAoMat.dispose();
+    this.astroHelmetMat.dispose();
+    this.shieldBubbleMat.dispose();
+    this.magnetRingMat.dispose();
+    this.windowDuskMat.dispose();
+    this.taxiSignMat.dispose();
+    this.policeRedMat.dispose();
+    this.policeBlueMat.dispose();
+    this.amberBeaconMat.dispose();
+    for (const m of this.neonSignMats) m.dispose();
+    this.sidewalkTileMat.dispose();
+    this.boomStripeMat.dispose();
+    this.crosswalkStripMat.dispose();
+    this.roadDashStripMat.dispose();
+    this.highwayYellowStripMat.dispose();
+    this.railSleepersStripMat.dispose();
+    this.taxiStripeMat.dispose();
+    this.glassMat.dispose();
+    this.tireMat.dispose();
+    this.hubcapMat.dispose();
+    this.chromeMat.dispose();
+  }
+
+  private trackTex<T extends THREE.Texture>(tex: T): T {
+    this.textures.push(tex);
+    return tex;
   }
 }

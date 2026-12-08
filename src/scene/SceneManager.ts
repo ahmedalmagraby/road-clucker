@@ -49,11 +49,9 @@ export class SceneManager {
     this.renderer.setSize(mountEl.clientWidth, mountEl.clientHeight);
     mountEl.appendChild(this.renderer.domElement);
 
-    // Hemisphere fill light for vibrant diorama bounce
     this.hemiLight = new THREE.HemisphereLight(0xc2ecff, 0x6ca965, 0.95);
     this.scene.add(this.hemiLight);
 
-    // Primary shadow-casting directional sun/moon light
     this.sunLight = new THREE.DirectionalLight(0xfff8e7, 1.85);
     this.sunLight.position.set(16, 28, 14);
     this.sunLight.castShadow = true;
@@ -61,7 +59,7 @@ export class SceneManager {
     this.sunLight.shadow.bias = -0.00045;
     this.sunLight.shadow.normalBias = 0.03;
 
-    const d = 24;
+    const d = 20;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -73,10 +71,23 @@ export class SceneManager {
     this.scene.add(this.sunLight.target);
   }
 
-  public applyQuality(dpr: number, shadowMapSize: number): void {
+  public applyQuality(
+    dpr: number,
+    shadowMapSize: number,
+    shadowFrustumHalfSize = 20,
+  ): void {
     const clampedDpr = Math.min(window.devicePixelRatio || 1, dpr);
     if (Math.abs(this.renderer.getPixelRatio() - clampedDpr) > 0.02) {
       this.renderer.setPixelRatio(clampedDpr);
+    }
+
+    const cam = this.sunLight.shadow.camera;
+    if (cam.right !== shadowFrustumHalfSize) {
+      cam.left = -shadowFrustumHalfSize;
+      cam.right = shadowFrustumHalfSize;
+      cam.top = shadowFrustumHalfSize;
+      cam.bottom = -shadowFrustumHalfSize;
+      cam.updateProjectionMatrix();
     }
 
     if (this.sunLight.shadow.mapSize.x !== shadowMapSize) {
@@ -97,10 +108,6 @@ export class SceneManager {
     this.renderer.setSize(w, h, false);
   }
 
-  /**
-   * Smoothly interpolates sky, fog, sun color/angle, and dusk factor
-   * across urban zone boundaries and snaps shadow frustum to texels.
-   */
   public updateAtmosphere(
     playerRow: number,
     focusX: number,
@@ -148,7 +155,7 @@ export class SceneManager {
     this.currentDuskFactor += (targetDusk - this.currentDuskFactor) * alpha;
     this.sunOffset.lerp(this.targetSunOffset, alpha);
 
-    // Snap shadow anchor to 0.5-unit steps to eliminate shadow texel swimming
+    // Snap shadow anchor to texel steps to eliminate shadow shimmer
     const snap = 0.5;
     const sx = Math.round(focusX / snap) * snap;
     const sz = Math.round((focusZ - 4) / snap) * snap;
@@ -163,6 +170,13 @@ export class SceneManager {
 
   public render(camera: THREE.Camera): void {
     this.renderer.render(this.scene, camera);
+  }
+
+  public dispose(): void {
+    if (this.sunLight.shadow.map) {
+      this.sunLight.shadow.map.dispose();
+    }
+    this.renderer.dispose();
   }
 
   private lerpHex(out: THREE.Color, hexA: number, hexB: number, t: number): void {
